@@ -12,9 +12,9 @@ use base64::Engine as _;
 use oms_confinement::{spawn_confined, spawn_confined_with_stdio, ConfinementPolicy, StdioConfig};
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch,
-    CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, LeaseEpoch,
-    LogicalCallId, MountMode, PolicyEpoch, ResourceHandleId, SchedulingClass, SessionId,
-    ToolInvocation, TrustClass, TurnId,
+    CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, FsConstraints,
+    LeaseEpoch, LogicalCallId, MountMode, PolicyEpoch, ResourceHandleId, SchedulingClass,
+    SessionId, ToolInvocation, TrustClass, TurnId,
 };
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
 use oms_sdk::{
@@ -306,7 +306,16 @@ fn build_invocation(
             policy_epoch: PolicyEpoch::initial(),
             capability_epoch: CapabilityEpoch::initial(),
         }),
-        granted_capabilities: Vec::new(),
+        granted_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(512 * 1024),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        }],
     }
 }
 
@@ -692,8 +701,12 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
             .await
             .expect_err("stale lease_epoch must be denied by broker");
         assert!(
-            matches!(err_stale_read, SdkError::CapabilityDenied(ref msg) if msg.contains("stale lease_epoch")),
-            "expected CapabilityDenied with stale lease_epoch message, got {err_stale_read:?}"
+            matches!(
+                err_stale_read,
+                SdkError::CapabilityDenied(ref msg)
+                    if msg.contains("stale authorization epoch") && !msg.contains("10")
+            ),
+            "expected scrubbed CapabilityDenied with stale authorization epoch and zero live-epoch oracle, got {err_stale_read:?}"
         );
 
         // (a5) list_dir with unauthorized root_handle & stale lease_epoch -> denied by broker!
@@ -723,8 +736,10 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
             .expect_err("list_dir with stale lease_epoch must be denied");
         assert!(matches!(err_list_stale, SdkError::CapabilityDenied(_)));
 
-        // Verify broker enforced all 5 broker-level denials (symlink, 2x root, 2x stale epoch).
-        assert_eq!(broker.denied_calls.load(Ordering::Relaxed), 5);
+        // Verify host-side defense-in-depth: 2x unauthorized-root denials are blocked at the
+        // `RpcToolClient` grant boundary (C1) before reaching `HostCapProxy`, while symlink +
+        // 2x stale-epoch denials (3 total) are enforced inside the broker itself.
+        assert_eq!(broker.denied_calls.load(Ordering::Relaxed), 3);
 
         client.shutdown();
         drop(client);
