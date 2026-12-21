@@ -3,8 +3,9 @@ name = "oms-tool-files"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Confined read-only RPC filesystem tool (`read_file`, `list_dir`) for OMS v2 (RFC-0001 Phase 1C)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tool-files"
+description = "Read-only workspace file tools for OMS"
 
 [dependencies]
 async-trait = "0.1"
