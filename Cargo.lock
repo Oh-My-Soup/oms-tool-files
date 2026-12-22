@@ -273,6 +273,7 @@ dependencies = [
  "oms-contracts",
  "oms-wire",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -303,6 +304,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protoc-bin-vendored",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

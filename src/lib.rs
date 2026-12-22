@@ -18,9 +18,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
-    ApprovalSeverity, CapabilityEpoch, CapabilitySpec, ContentBlock, ContractSlot, FsConstraints,
-    LeaseEpoch, MountMode, PolicyEpoch, RelativeResourcePath, ResourceHandleId, SchedulingClass,
-    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
+    ApprovalSeverity, CapabilityEpoch, CapabilitySpec, ConflictFootprint, ContentBlock,
+    ContractSlot, FsConstraints, LeaseEpoch, MountMode, PolicyEpoch, RelativeResourcePath,
+    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
+    ToolOutput, TrustClass,
 };
 use oms_sdk::{
     HostFsListRequest, HostFsReadRequest, RpcToolServer, SdkError, Tool, ToolExecutionContext,
@@ -77,6 +78,20 @@ pub fn build_rpc_server() -> RpcToolServer {
         .with_limits(limits)
         .with_tool(Arc::new(ReadFileTool))
         .with_tool(Arc::new(ListDirTool))
+}
+
+/// Both tools read the workspace, so a later call of the batch that writes to it waits for them.
+#[expect(
+    clippy::expect_used,
+    reason = "DEFAULT_ROOT_HANDLE is a constant valid handle id"
+)]
+fn workspace_read() -> ConflictFootprint {
+    ConflictFootprint {
+        read_resources: vec![
+            ResourceHandleId::new(DEFAULT_ROOT_HANDLE).expect("static root handle must be valid"),
+        ],
+        ..ConflictFootprint::default()
+    }
 }
 
 fn extract_fencing_epochs(
@@ -151,7 +166,7 @@ impl Tool for ReadFileTool {
                 "required": ["root_handle", "path"]
             }),
             scheduling_class: SchedulingClass::Read,
-            conflict_footprint: None,
+            conflict_footprint: Some(workspace_read()),
             approval_severity: ApprovalSeverity::Low,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
@@ -324,7 +339,7 @@ impl Tool for ListDirTool {
                 "required": ["root_handle"]
             }),
             scheduling_class: SchedulingClass::Read,
-            conflict_footprint: None,
+            conflict_footprint: Some(workspace_read()),
             approval_severity: ApprovalSeverity::Low,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
@@ -648,6 +663,7 @@ mod tests {
             host_caps: proxy.clone(),
             progress: ProgressReporter::new(LogicalCallId::new(1), sink.clone()),
             cancel: CancelSignal::never(),
+            earlier_settled: oms_sdk::EarlierSettled::default(),
         };
         let out = ReadFileTool
             .execute(
@@ -683,6 +699,7 @@ mod tests {
             host_caps: proxy.clone(),
             progress: ProgressReporter::noop(LogicalCallId::new(2)),
             cancel: CancelSignal::never(),
+            earlier_settled: oms_sdk::EarlierSettled::default(),
         };
         let out_trunc = ReadFileTool
             .execute(
@@ -714,6 +731,7 @@ mod tests {
             host_caps: proxy,
             progress: ProgressReporter::noop(LogicalCallId::new(3)),
             cancel: CancelSignal::never(),
+            earlier_settled: oms_sdk::EarlierSettled::default(),
         };
         let out_bin = ReadFileTool
             .execute(
@@ -748,6 +766,7 @@ mod tests {
                 host_caps: proxy.clone(),
                 progress: ProgressReporter::noop(LogicalCallId::new(1)),
                 cancel: CancelSignal::never(),
+                earlier_settled: oms_sdk::EarlierSettled::default(),
             };
             let err = ReadFileTool
                 .execute(
@@ -774,6 +793,7 @@ mod tests {
             host_caps: proxy.clone(),
             progress: ProgressReporter::noop(LogicalCallId::new(2)),
             cancel: CancelSignal::never(),
+            earlier_settled: oms_sdk::EarlierSettled::default(),
         };
         let listed = ListDirTool
             .execute(
@@ -796,6 +816,7 @@ mod tests {
             host_caps: proxy,
             progress: ProgressReporter::noop(LogicalCallId::new(3)),
             cancel: CancelSignal::never(),
+            earlier_settled: oms_sdk::EarlierSettled::default(),
         };
         let err = ListDirTool
             .execute(
@@ -812,5 +833,14 @@ mod tests {
             .await
             .expect_err("list_dir traversal must fail");
         assert!(matches!(err, SdkError::Contract(_)));
+    }
+
+    #[test]
+    fn both_tools_tell_that_they_read_the_workspace() {
+        for descriptor in [ReadFileTool.descriptor(), ListDirTool.descriptor()] {
+            let footprint = descriptor.conflict_footprint.unwrap();
+            assert_eq!(footprint.read_resources[0].as_str(), DEFAULT_ROOT_HANDLE);
+            assert_eq!(footprint.write_resources, []);
+        }
     }
 }
