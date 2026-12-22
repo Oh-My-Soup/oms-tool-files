@@ -581,6 +581,31 @@ async fn max_bytes_limits_hashline_and_base64_output() {
 }
 
 #[tokio::test]
+async fn only_the_header_and_a_short_note_exceed_max_bytes() {
+    let empty = "\n".repeat(300_000);
+    let short = "a\n€\n".repeat(100_000);
+    let long = format!("a\n{}\nb\n", "x".repeat(1024 * 1024));
+    for content in [&empty, &short, &long] {
+        for max_bytes in [1, 1000, MAX_READ_BYTES_CAP] {
+            for arguments in [
+                serde_json::json!({ "max_bytes": max_bytes }),
+                serde_json::json!({ "max_bytes": max_bytes, "offset_line": 2, "limit_lines": 1 }),
+                serde_json::json!({ "max_bytes": max_bytes, "offset_line": 2 }),
+            ] {
+                let (output, _) = read_content(true, content.as_bytes(), arguments.clone()).await;
+                let text = text_of(&output);
+                let header = text.lines().next().unwrap().len();
+                assert!(
+                    text.len() <= header + max_bytes as usize + 256,
+                    "{arguments}: {}",
+                    text.len()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_chunk_ends_between_two_characters() {
     let content = "aäb".as_bytes();
     let mut text = String::new();

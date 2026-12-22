@@ -185,8 +185,11 @@ pub(super) struct HashlineWindow {
     pub(super) is_cut: bool,
 }
 
-/// Show up to `limit_lines` lines from `offset_line` on, in at most `max_bytes`. The numbers count
-/// too, because a file can have millions of empty lines.
+/// Show up to `limit_lines` lines from `offset_line` on, in at most `max_bytes`. The numbers and
+/// line breaks count too, because a file can have millions of empty lines.
+///
+/// Only the header line and at most 256 bytes of notes about missing lines come on top, so that even
+/// the smallest limit says how to go on. Lines are never cut.
 pub(super) fn format_hashline_window(
     path: &str,
     tag: &str,
