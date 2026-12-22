@@ -1,0 +1,237 @@
+//! Hashline output of `read_file`: the content tag of a file and its numbered lines.
+
+use std::fmt::Write as _;
+
+pub(super) fn normalize_lf_no_bom(raw: &str) -> String {
+    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if !stripped.contains('\r') {
+        return stripped.to_owned();
+    }
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Compute the uppercase 4-hex XXH32 hashline content tag matching `oms-tool-edit::file_hash`.
+pub fn compute_hashline_tag(lf_text: &str) -> String {
+    const PRIME1: u32 = 0x9E37_79B1;
+    const PRIME2: u32 = 0x85EB_CA77;
+    const PRIME3: u32 = 0xC2B2_AE3D;
+    const PRIME4: u32 = 0x27D4_EB2F;
+    const PRIME5: u32 = 0x1656_67B1;
+
+    struct Xxh32 {
+        total_len: u64,
+        acc1: u32,
+        acc2: u32,
+        acc3: u32,
+        acc4: u32,
+        mem: [u8; 16],
+        mem_size: usize,
+    }
+
+    impl Xxh32 {
+        const fn new() -> Self {
+            Self {
+                total_len: 0,
+                acc1: PRIME1.wrapping_add(PRIME2),
+                acc2: PRIME2,
+                acc3: 0,
+                acc4: 0_u32.wrapping_sub(PRIME1),
+                mem: [0; 16],
+                mem_size: 0,
+            }
+        }
+
+        const fn round(acc: u32, lane: u32) -> u32 {
+            acc.wrapping_add(lane.wrapping_mul(PRIME2))
+                .rotate_left(13)
+                .wrapping_mul(PRIME1)
+        }
+
+        const fn stripe(&mut self, block: &[u8; 16]) {
+            self.acc1 = Self::round(
+                self.acc1,
+                u32::from_le_bytes([block[0], block[1], block[2], block[3]]),
+            );
+            self.acc2 = Self::round(
+                self.acc2,
+                u32::from_le_bytes([block[4], block[5], block[6], block[7]]),
+            );
+            self.acc3 = Self::round(
+                self.acc3,
+                u32::from_le_bytes([block[8], block[9], block[10], block[11]]),
+            );
+            self.acc4 = Self::round(
+                self.acc4,
+                u32::from_le_bytes([block[12], block[13], block[14], block[15]]),
+            );
+        }
+
+        fn update(&mut self, mut data: &[u8]) {
+            if data.is_empty() {
+                return;
+            }
+            self.total_len = self.total_len.wrapping_add(data.len() as u64);
+            if self.mem_size > 0 {
+                let need = 16 - self.mem_size;
+                if data.len() < need {
+                    if let Some(dst) = self.mem.get_mut(self.mem_size..self.mem_size + data.len()) {
+                        dst.copy_from_slice(data);
+                    }
+                    self.mem_size += data.len();
+                    return;
+                }
+                if let (Some(dst), Some(head)) =
+                    (self.mem.get_mut(self.mem_size..16), data.get(..need))
+                {
+                    dst.copy_from_slice(head);
+                }
+                let block = self.mem;
+                self.stripe(&block);
+                self.mem_size = 0;
+                data = data.get(need..).unwrap_or(&[]);
+            }
+            while let Some((chunk, rest)) = data.split_first_chunk::<16>() {
+                self.stripe(chunk);
+                data = rest;
+            }
+            if !data.is_empty() {
+                if let Some(dst) = self.mem.get_mut(..data.len()) {
+                    dst.copy_from_slice(data);
+                }
+                self.mem_size = data.len();
+            }
+        }
+
+        fn digest(&self) -> u32 {
+            let mut hash = if self.total_len >= 16 {
+                self.acc1
+                    .rotate_left(1)
+                    .wrapping_add(self.acc2.rotate_left(7))
+                    .wrapping_add(self.acc3.rotate_left(12))
+                    .wrapping_add(self.acc4.rotate_left(18))
+            } else {
+                PRIME5
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "XXH32 specification explicitly adds total_len mod 2^32"
+            )]
+            {
+                hash = hash.wrapping_add(self.total_len as u32);
+            }
+            let mut tail = self.mem.get(..self.mem_size).unwrap_or(&[]);
+            while let Some((lane_bytes, rest)) = tail.split_first_chunk::<4>() {
+                let lane = u32::from_le_bytes(*lane_bytes);
+                hash = hash
+                    .wrapping_add(lane.wrapping_mul(PRIME3))
+                    .rotate_left(17)
+                    .wrapping_mul(PRIME4);
+                tail = rest;
+            }
+            for &byte in tail {
+                hash = hash
+                    .wrapping_add(u32::from(byte).wrapping_mul(PRIME5))
+                    .rotate_left(11)
+                    .wrapping_mul(PRIME1);
+            }
+            hash ^= hash >> 15;
+            hash = hash.wrapping_mul(PRIME2);
+            hash ^= hash >> 13;
+            hash = hash.wrapping_mul(PRIME3);
+            hash ^= hash >> 16;
+            hash
+        }
+    }
+
+    let bytes = lf_text.as_bytes();
+    let mut hasher = Xxh32::new();
+    let mut run_start = 0_usize;
+    let mut line_start = 0_usize;
+    for segment in lf_text.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let kept = line.trim_end_matches([' ', '\t', '\r']).len();
+        if kept < line.len() {
+            if let Some(slice) = bytes.get(run_start..line_start + kept) {
+                hasher.update(slice);
+            }
+            run_start = line_start + line.len();
+        }
+        line_start += segment.len();
+    }
+    if let Some(rest) = bytes.get(run_start..) {
+        hasher.update(rest);
+    }
+    format!("{:04X}", hasher.digest() & 0xffff)
+}
+
+pub(super) fn format_hashline_window(
+    path: &str,
+    tag: &str,
+    lf_text: &str,
+    offset_line: Option<u32>,
+    limit_lines: Option<u32>,
+) -> (String, Option<Vec<u32>>) {
+    let header = if path
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch == '#' || ch == ']' || ch == '"')
+    {
+        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("[\"{escaped}\"#{tag}]")
+    } else {
+        format!("[{path}#{tag}]")
+    };
+
+    if lf_text.is_empty() {
+        return (header, Some(Vec::new()));
+    }
+
+    let mut lines: Vec<&str> = lf_text.split('\n').collect();
+    if lf_text.ends_with('\n') {
+        let _ = lines.pop();
+    }
+    let total = lines.len();
+    let start_idx = offset_line.unwrap_or(1).saturating_sub(1) as usize;
+    let end_idx = match limit_lines {
+        Some(limit) => start_idx.saturating_add(limit as usize).min(total),
+        None => total,
+    };
+
+    let windowed = start_idx > 0 || end_idx < total;
+    let mut out = header;
+    let mut shown = Vec::new();
+    if start_idx > 0 && start_idx < total {
+        out.push_str("\n…");
+    }
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .skip(start_idx)
+        .take(end_idx.saturating_sub(start_idx))
+    {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "writing into a String is infallible"
+        )]
+        let _ = write!(out, "\n{line_no}:{line}");
+        if windowed {
+            shown.push(line_no);
+        }
+    }
+    if end_idx < total {
+        out.push_str("\n…");
+    }
+    (out, windowed.then_some(shown))
+}
