@@ -9,11 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::{env, process::ExitCode, time::Duration};
+
 use oms_contracts::ConnectionEpoch;
 use oms_tool_files::build_rpc_server;
-use std::env;
-use std::process::ExitCode;
-use std::time::Duration;
 
 enum CliMode {
     ServeRpc { connection_epoch: ConnectionEpoch },
@@ -50,7 +49,9 @@ where
 
     if let Some(path) = probe_direct_read {
         if connection_epoch.is_some() {
-            return Err("--probe-direct-read cannot be combined with --connection-epoch".to_owned());
+            return Err(
+                "--probe-direct-read cannot be combined with --connection-epoch".to_owned(),
+            );
         }
         return Ok(CliMode::ProbeDirectRead { path });
     }
@@ -78,7 +79,11 @@ fn run_probe_direct_read(path: &str) -> ExitCode {
         }
         Err(err) => {
             let errno = err.raw_os_error().unwrap_or(-1);
-            eprintln!("DIRECT_READ_ERR:kind={:?}:errno={}:{err}", err.kind(), errno);
+            eprintln!(
+                "DIRECT_READ_ERR:kind={:?}:errno={}:{err}",
+                err.kind(),
+                errno
+            );
             let code = u8::try_from(errno)
                 .ok()
                 .filter(|&c| (1..=125).contains(&c))
@@ -106,7 +111,9 @@ fn main() -> ExitCode {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    eprintln!("oms-tool-files: failed to build Tokio current_thread runtime: {err}");
+                    eprintln!(
+                        "oms-tool-files: failed to build Tokio current_thread runtime: {err}"
+                    );
                     return ExitCode::FAILURE;
                 }
             };
@@ -156,8 +163,12 @@ mod tests {
             CliMode::ProbeDirectRead { .. } => panic!("expected ServeRpc"),
         }
 
-        match parse_cli_args(args(&["oms-tool-files", "--probe-direct-read", "/etc/hostname"]))
-            .unwrap()
+        match parse_cli_args(args(&[
+            "oms-tool-files",
+            "--probe-direct-read",
+            "/etc/hostname",
+        ]))
+        .unwrap()
         {
             CliMode::ProbeDirectRead { path } => assert_eq!(path, "/etc/hostname"),
             CliMode::ServeRpc { .. } => panic!("expected ProbeDirectRead"),
@@ -165,13 +176,15 @@ mod tests {
 
         assert!(parse_cli_args(args(&["oms-tool-files", "--connection-epoch", "0"])).is_err());
         assert!(parse_cli_args(args(&["oms-tool-files", "--unknown"])).is_err());
-        assert!(parse_cli_args(args(&[
-            "oms-tool-files",
-            "--connection-epoch",
-            "2",
-            "--probe-direct-read",
-            "/tmp/x"
-        ]))
-        .is_err());
+        assert!(
+            parse_cli_args(args(&[
+                "oms-tool-files",
+                "--connection-epoch",
+                "2",
+                "--probe-direct-read",
+                "/tmp/x"
+            ]))
+            .is_err()
+        );
     }
 }

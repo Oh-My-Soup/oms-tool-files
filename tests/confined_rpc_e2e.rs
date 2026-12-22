@@ -7,9 +7,21 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    fs,
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
 use async_trait::async_trait;
 use base64::Engine as _;
-use oms_confinement::{spawn_confined, spawn_confined_with_stdio, ConfinementPolicy, StdioConfig};
+use oms_confinement::{ConfinementPolicy, StdioConfig, spawn_confined, spawn_confined_with_stdio};
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch,
     CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, FsConstraints,
@@ -18,17 +30,10 @@ use oms_contracts::{
 };
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
 use oms_sdk::{
-    default_handshake_info, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, RpcToolClient, SdkError, ToolStreamEvent,
+    HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, RpcToolClient, SdkError, ToolStreamEvent, default_handshake_info,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use std::fs;
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
 fn tool_bin() -> PathBuf {
@@ -190,16 +195,13 @@ impl HostCapProxy for BrokerHostCapProxy {
             });
         }
 
-        let mut file = self
-            .confined_root
-            .open_file_readonly(rel)
-            .map_err(|err| {
-                let mapped = map_fs_safe_error(err);
-                if matches!(mapped, SdkError::CapabilityDenied(_)) {
-                    self.denied_calls.fetch_add(1, Ordering::Relaxed);
-                }
-                mapped
-            })?;
+        let mut file = self.confined_root.open_file_readonly(rel).map_err(|err| {
+            let mapped = map_fs_safe_error(err);
+            if matches!(mapped, SdkError::CapabilityDenied(_)) {
+                self.denied_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            mapped
+        })?;
         let total_size = file
             .metadata()
             .map_err(|e| SdkError::Internal(format!("stat file failed: {e}")))?
@@ -392,10 +394,11 @@ async fn test_1_authorized_brokered_read_and_list() {
         assert_eq!(desc.scheduling_class, SchedulingClass::Read);
         assert_eq!(desc.approval_severity, ApprovalSeverity::Low);
         assert_eq!(desc.mount_mode, MountMode::TopLevel);
-        assert!(desc
-            .required_capabilities
-            .iter()
-            .any(|cap| matches!(cap, CapabilitySpec::FsRead { .. })));
+        assert!(
+            desc.required_capabilities
+                .iter()
+                .any(|cap| matches!(cap, CapabilitySpec::FsRead { .. }))
+        );
     }
 
     // 2. Streaming read_file on README.md proves progress + mid-invocation HostCall callback
@@ -516,7 +519,10 @@ async fn test_1_authorized_brokered_read_and_list() {
         .await
         .expect("binary read_file must succeed");
     assert_eq!(bin_out.details_json["encoding"], "base64");
-    assert_eq!(bin_out.details_json["bytes_read"], binary_bytes.len() as u64);
+    assert_eq!(
+        bin_out.details_json["bytes_read"],
+        binary_bytes.len() as u64
+    );
     match &bin_out.content_blocks[0] {
         ContentBlock::Text { text } => {
             let decoded = base64::engine::general_purpose::STANDARD

@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
@@ -21,13 +23,11 @@ use oms_contracts::{
     SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
 use oms_sdk::{
-    default_handshake_info, HostFsListRequest, HostFsReadRequest, RpcToolServer, SdkError, Tool,
-    ToolExecutionContext,
+    HostFsListRequest, HostFsReadRequest, RpcToolServer, SdkError, Tool, ToolExecutionContext,
+    default_handshake_info,
 };
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
+use oms_wire::{WireLimits, proto::HandshakeInfo};
 use serde::Deserialize;
-use std::sync::Arc;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-files";
@@ -176,10 +176,8 @@ impl Tool for ReadFileTool {
             ));
         }
 
-        let input: ReadFileInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid read_file arguments: {e}"))
-            })?;
+        let input: ReadFileInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| SdkError::InvalidArgument(format!("invalid read_file arguments: {e}")))?;
 
         let root_handle = ResourceHandleId::new(input.root_handle)?;
         let relative_path = RelativeResourcePath::parse(&input.path)?;
@@ -196,8 +194,9 @@ impl Tool for ReadFileTool {
                     "read_file max_bytes must be >= 1".into(),
                 ));
             }
-            Some(n) => u32::try_from(n.min(u64::from(MAX_READ_BYTES_CAP)))
-                .unwrap_or(MAX_READ_BYTES_CAP),
+            Some(n) => {
+                u32::try_from(n.min(u64::from(MAX_READ_BYTES_CAP))).unwrap_or(MAX_READ_BYTES_CAP)
+            }
         };
         let offset = input.offset.unwrap_or(0);
 
@@ -205,7 +204,10 @@ impl Tool for ReadFileTool {
 
         ctx.progress
             .emit(
-                format!("reading {} via host capability broker", relative_path.as_str()),
+                format!(
+                    "reading {} via host capability broker",
+                    relative_path.as_str()
+                ),
                 None,
                 None,
             )
@@ -341,10 +343,8 @@ impl Tool for ListDirTool {
             ));
         }
 
-        let input: ListDirInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid list_dir arguments: {e}"))
-            })?;
+        let input: ListDirInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| SdkError::InvalidArgument(format!("invalid list_dir arguments: {e}")))?;
 
         let root_handle = ResourceHandleId::new(input.root_handle)?;
         let relative_path = match input.path {
@@ -447,7 +447,8 @@ impl Tool for ListDirTool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{collections::BTreeMap, sync::Mutex};
+
     use oms_contracts::{
         ArtifactDigest, AuthorizationBinding, BranchId, ContentDigest, LogicalCallId, ModuleId,
         ModuleManifest, ModuleTransport, PublisherId, SessionId, ToolProgressUpdate, TurnId,
@@ -456,8 +457,8 @@ mod tests {
         CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListResponse, HostFsReadResponse,
         ProgressReporter, ProgressSink,
     };
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
+
+    use super::*;
 
     struct RecordingProgressSink {
         updates: Mutex<Vec<ToolProgressUpdate>>,
@@ -519,7 +520,9 @@ mod tests {
                 return Err(SdkError::NotFound(req.relative_path.as_str().to_owned()));
             };
             let start = (req.offset as usize).min(bytes.len());
-            let end = start.saturating_add(req.max_bytes as usize).min(bytes.len());
+            let end = start
+                .saturating_add(req.max_bytes as usize)
+                .min(bytes.len());
             Ok(HostFsReadResponse {
                 content: bytes[start..end].to_vec(),
                 eof: end == bytes.len(),
@@ -589,7 +592,10 @@ mod tests {
             .expect("oms-module.toml must parse and validate");
         assert_eq!(manifest.module_id, ModuleId::new("oms/tool-files").unwrap());
         assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
-        assert_eq!(manifest.module_package_version, semver::Version::new(0, 1, 0));
+        assert_eq!(
+            manifest.module_package_version,
+            semver::Version::new(0, 1, 0)
+        );
         assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
         assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
         assert_eq!(manifest.interfaces.len(), 1);
