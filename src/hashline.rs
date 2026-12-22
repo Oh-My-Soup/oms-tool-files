@@ -185,7 +185,8 @@ pub(super) struct HashlineWindow {
     pub(super) is_cut: bool,
 }
 
-/// Show up to `limit_lines` lines from `offset_line` on, with at most `max_bytes` of their text.
+/// Show up to `limit_lines` lines from `offset_line` on, in at most `max_bytes`. The numbers count
+/// too, because a file can have millions of empty lines.
 pub(super) fn format_hashline_window(
     path: &str,
     tag: &str,
@@ -237,17 +238,19 @@ pub(super) fn format_hashline_window(
         .take(end_idx.saturating_sub(start_idx))
     {
         let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
-        let Some(rest) = left.checked_sub(line.len()) else {
-            push_cut_notice(&mut out, line_no, line.len(), shown.is_empty());
-            is_cut = true;
-            break;
-        };
-        left = rest;
+        let row_start = out.len();
         #[expect(
             clippy::let_underscore_must_use,
             reason = "writing into a String is infallible"
         )]
         let _ = write!(out, "\n{line_no}:{line}");
+        let Some(rest) = left.checked_sub(out.len().saturating_sub(row_start)) else {
+            out.truncate(row_start);
+            push_cut_notice(&mut out, line_no, line.len(), shown.is_empty());
+            is_cut = true;
+            break;
+        };
+        left = rest;
         shown.push(line_no);
     }
     if end_idx < total && !is_cut {

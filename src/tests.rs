@@ -551,7 +551,7 @@ async fn max_bytes_limits_hashline_and_base64_output() {
     let (output, observed) = read_content(
         true,
         b"aaaa\nbbbb\ncccc\n",
-        serde_json::json!({ "max_bytes": 9 }),
+        serde_json::json!({ "max_bytes": 14 }),
     )
     .await;
     let tag = compute_hashline_tag("aaaa\nbbbb\ncccc\n");
@@ -563,6 +563,11 @@ async fn max_bytes_limits_hashline_and_base64_output() {
     );
     assert_eq!(output.details_json["truncated"], true);
     assert_eq!(observed, [Some(vec![1, 2])]);
+
+    let empty_lines = "\n".repeat(200_000);
+    let (output, _) = read_content(true, empty_lines.as_bytes(), serde_json::json!({})).await;
+    assert!(text_of(&output).len() < DEFAULT_MAX_READ_BYTES as usize + 200);
+    assert_eq!(output.details_json["truncated"], true);
 
     let long_line = "x".repeat(MAX_READ_BYTES_CAP as usize);
     let (output, observed) = read_content(true, long_line.as_bytes(), serde_json::json!({})).await;
