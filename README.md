@@ -15,6 +15,8 @@ oms-next module enable files --apply
 
 The enable command also adds `files` to the `tools` config key. If you pass `--tools`, include `files`. They are skipped when `oms-next` is launched from `$HOME`.
 
+Links are not followed. On Windows, junctions, data streams (`a.txt:b`), device names (`NUL`) and short names (`SECRET~1`) are refused too.
+
 ## Permissions
 
 - Files: read and list the workspace, including subdirectories. Reads are limited to 512 KiB each.

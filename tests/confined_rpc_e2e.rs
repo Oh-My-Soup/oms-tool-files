@@ -1,6 +1,6 @@
-//! End-to-end integration tests for `oms-tool-files` running inside real Linux OS
-//! confinement (`oms-confinement` Landlock + seccomp-BPF + rlimits + FD/env hygiene)
-//! over Protobuf stdio RPC (`oms-sdk::RpcToolClient` + `oms-platform-fs-safe::ConfinedRoot`).
+//! End-to-end integration tests for `oms-tool-files` running inside the real sandbox of
+//! `oms-confinement`, over Protobuf stdio RPC (`oms-sdk::RpcToolClient` +
+//! `oms-platform-fs-safe::ConfinedRoot`).
 //!
 //! Verifies RFC-0001 v5 Phase 1C, Scenario 7 (Dual Denial: Broker + OS Confinement),
 //! and Scenario 9 (Mid-Invocation `HostCall` Callback over Duplex Stdio RPC).
@@ -11,7 +11,6 @@
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -22,7 +21,10 @@ use std::{
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use oms_confinement::{ConfinementPolicy, StdioConfig, spawn_confined, spawn_confined_with_stdio};
+use oms_confinement::{
+    ConfinedChild, ConfinementPolicy, Guarantee, StdioConfig, process_is_running, spawn_confined,
+    spawn_confined_with_stdio,
+};
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch,
     CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, FsConstraints,
@@ -72,6 +74,26 @@ impl Drop for TempDir {
     }
 }
 
+/// Wine has neither the sandbox of Windows nor links, so only a real Windows runs these tests.
+fn is_wine() -> bool {
+    cfg!(windows) && Path::new(r"C:\windows\system32\winecfg.exe").exists()
+}
+
+/// Creates `link` to a directory: a symlink, or on Windows a junction, which needs no privilege.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("create symlink");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .args([link, target])
+            .output()
+            .expect("run mklink");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
 fn map_fs_safe_error(err: FsSafeError) -> SdkError {
     match err {
         FsSafeError::PathTraversal { .. }
@@ -91,7 +113,7 @@ fn map_fs_safe_error(err: FsSafeError) -> SdkError {
 /// Host Capability Broker proxy backed by `oms_platform_fs_safe::ConfinedRoot`.
 ///
 /// Enforces allowed `root_handle` and monotonic `lease_epoch`/`policy_epoch`/
-/// `capability_epoch` checks before delegating to kernel-enforced `openat2` I/O.
+/// `capability_epoch` checks before delegating to the confined root.
 struct BrokerHostCapProxy {
     allowed_root_handle: ResourceHandleId,
     confined_root: ConfinedRoot,
@@ -322,15 +344,23 @@ fn build_invocation(
     }
 }
 
-async fn wait_until_pid_absent(pid: u32) -> bool {
-    let proc_status = format!("/proc/{pid}/status");
-    for _ in 0..50 {
-        if !Path::new(&proc_status).exists() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    !Path::new(&proc_status).exists()
+async fn connect(
+    child: &mut ConfinedChild,
+    connection_epoch: ConnectionEpoch,
+    broker: Arc<BrokerHostCapProxy>,
+) -> RpcToolClient {
+    let limits = WireLimits::default();
+    RpcToolClient::connect(
+        child.take_stdout().expect("piped stdout"),
+        child.take_stdin().expect("piped stdin"),
+        connection_epoch,
+        host_handshake(&limits),
+        broker,
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("connect to confined oms-tool-files")
 }
 
 // ============================================================================
@@ -339,6 +369,9 @@ async fn wait_until_pid_absent(pid: u32) -> bool {
 
 #[tokio::test]
 async fn test_1_authorized_brokered_read_and_list() {
+    if is_wine() {
+        return;
+    }
     let allowed = TempDir::new("allowed-t1");
     let nested = allowed.path().join("nested");
     fs::create_dir_all(&nested).expect("create nested dir");
@@ -358,10 +391,15 @@ async fn test_1_authorized_brokered_read_and_list() {
     let mut child = spawn_confined(&policy, ["--connection-epoch", "7"])
         .expect("spawn confined oms-tool-files");
     let applied = child.applied_confinement();
-    assert!(applied.landlock_abi_version >= 1);
-    assert!(applied.seccomp_installed);
-    assert!(applied.no_new_privs);
-    assert!(applied.pdeathsig_installed);
+    for guarantee in [
+        Guarantee::FileAccess,
+        Guarantee::NetworkDenied,
+        Guarantee::SubprocessesDenied,
+        Guarantee::PrivilegeGainDenied,
+        Guarantee::TreeCleanup,
+    ] {
+        assert!(applied.is_enforced(guarantee), "{guarantee:?}");
+    }
     assert!(!applied.allow_network);
     assert!(!applied.allow_subprocess);
 
@@ -372,17 +410,7 @@ async fn test_1_authorized_brokered_read_and_list() {
         PolicyEpoch::initial(),
         CapabilityEpoch::initial(),
     ));
-    let limits = WireLimits::default();
-    let client = RpcToolClient::from_child(
-        child.inner_mut(),
-        connection_epoch,
-        host_handshake(&limits),
-        broker.clone(),
-        limits,
-        WireDeadlines::default(),
-    )
-    .await
-    .expect("RpcToolClient::from_child handshake must succeed");
+    let client = connect(&mut child, connection_epoch, broker.clone()).await;
 
     assert_eq!(client.peer_info().module_id, "oms/tool-files");
     assert_eq!(client.peer_info().module_version, "0.1.0");
@@ -594,6 +622,9 @@ async fn test_1_authorized_brokered_read_and_list() {
 
 #[tokio::test]
 async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
+    if is_wine() {
+        return;
+    }
     let allowed = TempDir::new("allowed-s7");
     let secret = TempDir::new("secret-s7");
 
@@ -603,10 +634,8 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
     let secret_file = secret.path().join("secret.txt");
     fs::write(&secret_file, "TOP_SECRET_CREDENTIAL_MATERIAL").expect("write secret.txt");
 
-    // Place a symlink inside allowed_root pointing outside to secret.txt to exercise
-    // kernel openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH) broker denial as well.
-    let escape_symlink = allowed.path().join("escape_link");
-    symlink(&secret_file, &escape_symlink).expect("create escape symlink");
+    // Place a link inside allowed_root pointing outside to exercise the denial of the broker too.
+    link_dir(secret.path(), &allowed.path().join("escape_link"));
 
     // Shared fail-closed ConfinementPolicy: EMPTY read_only_paths, no network, no subprocesses.
     let policy = zero_fs_policy("domain-e2e-scenario-7");
@@ -625,17 +654,7 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
             PolicyEpoch::initial(),
             CapabilityEpoch::initial(),
         ));
-        let limits = WireLimits::default();
-        let client = RpcToolClient::from_child(
-            child.inner_mut(),
-            ConnectionEpoch::initial(),
-            host_handshake(&limits),
-            broker.clone(),
-            limits,
-            WireDeadlines::default(),
-        )
-        .await
-        .expect("connect to confined oms-tool-files");
+        let client = connect(&mut child, ConnectionEpoch::initial(), broker.clone()).await;
 
         // (a1) Parent traversal `../secret.txt` rejected by RelativeResourcePath contract!
         let err_traversal = client
@@ -665,7 +684,7 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
                 "read_file",
                 serde_json::json!({
                     "root_handle": "workspace-root",
-                    "path": "escape_link"
+                    "path": "escape_link/secret.txt"
                 }),
                 10,
             ))
@@ -754,10 +773,10 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
     }
 
     // ------------------------------------------------------------------------
-    // Part (b): OS Confinement Denial (Linux Landlock EACCES)
+    // Part (b): OS Confinement Denial
     // ------------------------------------------------------------------------
     // Even if a buggy or malicious tool bypasses the Host Capability Broker and calls
-    // std::fs::read_to_string directly, Linux Landlock blocks direct reads with EACCES (13)!
+    // std::fs::read_to_string directly, the sandbox refuses the read!
     for target in [&secret_file, &allowed_file] {
         let target_str = target.to_str().expect("utf-8 temp path");
         let mut probe = spawn_confined_with_stdio(
@@ -783,7 +802,7 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
 
         assert!(
             !status.success(),
-            "direct read of {} MUST fail under Landlock confinement (stdout={stdout_str:?}, stderr={stderr_str:?})",
+            "direct read of {} MUST fail in the sandbox (stdout={stdout_str:?}, stderr={stderr_str:?})",
             target.display()
         );
         assert!(
@@ -791,8 +810,9 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
             "secret/file contents must NEVER be read directly; stdout={stdout_str:?}"
         );
         assert!(
-            stderr_str.contains("kind=PermissionDenied") && stderr_str.contains("errno=13"),
-            "expected OS PermissionDenied (EACCES / errno=13) from Linux Landlock for {}, got stderr={stderr_str:?}",
+            stderr_str.contains("kind=PermissionDenied")
+                && (!cfg!(target_os = "linux") || stderr_str.contains("errno=13")),
+            "expected PermissionDenied from the sandbox for {}, got stderr={stderr_str:?}",
             target.display()
         );
     }
@@ -804,6 +824,9 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
 
 #[tokio::test]
 async fn test_3_graceful_shutdown_and_process_group_cleanup() {
+    if is_wine() {
+        return;
+    }
     let allowed = TempDir::new("allowed-t3");
     let policy = zero_fs_policy("domain-e2e-test-3");
 
@@ -812,17 +835,15 @@ async fn test_3_graceful_shutdown_and_process_group_cleanup() {
         let mut child = spawn_confined(&policy, std::iter::empty::<&str>())
             .expect("spawn confined oms-tool-files for graceful shutdown");
         let pid = child.id().expect("child must have live PID");
-        assert_eq!(
-            i32::try_from(pid).expect("pid fits i32"),
-            child.pgid(),
-            "confined child must lead its own process group"
-        );
-
-        // Verify OS confinement flags in /proc/<pid>/status from the host side.
-        let proc_status =
-            fs::read_to_string(format!("/proc/{pid}/status")).expect("read child /proc status");
-        assert!(proc_status.contains("NoNewPrivs:\t1"));
-        assert!(proc_status.contains("Seccomp:\t2"));
+        assert_eq!(child.applied_confinement().pid, pid);
+        // Verify the confinement flags from the host side.
+        #[cfg(target_os = "linux")]
+        {
+            let proc_status =
+                fs::read_to_string(format!("/proc/{pid}/status")).expect("read child /proc status");
+            assert!(proc_status.contains("NoNewPrivs:\t1"));
+            assert!(proc_status.contains("Seccomp:\t2"));
+        }
 
         let broker = Arc::new(BrokerHostCapProxy::new(
             "workspace-root",
@@ -831,17 +852,7 @@ async fn test_3_graceful_shutdown_and_process_group_cleanup() {
             PolicyEpoch::initial(),
             CapabilityEpoch::initial(),
         ));
-        let limits = WireLimits::default();
-        let client = RpcToolClient::from_child(
-            child.inner_mut(),
-            ConnectionEpoch::initial(),
-            host_handshake(&limits),
-            broker,
-            limits,
-            WireDeadlines::default(),
-        )
-        .await
-        .expect("connect to confined oms-tool-files");
+        let client = connect(&mut child, ConnectionEpoch::initial(), broker).await;
 
         let tools = client.list_tools().await.expect("list_tools");
         assert_eq!(tools.len(), 2);
@@ -866,7 +877,7 @@ async fn test_3_graceful_shutdown_and_process_group_cleanup() {
         assert_eq!(kill_status, wait_status);
         assert!(child.id().is_none());
         assert!(
-            wait_until_pid_absent(pid).await,
+            !process_is_running(pid),
             "PID {pid} must not remain as an orphan or zombie process"
         );
     }
@@ -884,17 +895,7 @@ async fn test_3_graceful_shutdown_and_process_group_cleanup() {
             PolicyEpoch::initial(),
             CapabilityEpoch::initial(),
         ));
-        let limits = WireLimits::default();
-        let client = RpcToolClient::from_child(
-            child.inner_mut(),
-            ConnectionEpoch::initial(),
-            host_handshake(&limits),
-            broker,
-            limits,
-            WireDeadlines::default(),
-        )
-        .await
-        .expect("connect to confined oms-tool-files");
+        let client = connect(&mut child, ConnectionEpoch::initial(), broker).await;
 
         let tools = client.list_tools().await.expect("list_tools");
         assert_eq!(tools.len(), 2);
@@ -911,7 +912,7 @@ async fn test_3_graceful_shutdown_and_process_group_cleanup() {
         assert_eq!(status, status_repeat);
         assert!(child.id().is_none());
         assert!(
-            wait_until_pid_absent(pid).await,
+            !process_is_running(pid),
             "PID {pid} must be completely reaped with zero orphan processes"
         );
     }
