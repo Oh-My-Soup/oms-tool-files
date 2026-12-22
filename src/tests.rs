@@ -20,7 +20,7 @@ use oms_sdk::{
     ToolExecutionContext,
 };
 
-use super::*;
+use super::{hashline::format_hashline_window, *};
 
 struct RecordingProgressSink {
     updates: Mutex<Vec<ToolProgressUpdate>>,
@@ -438,6 +438,26 @@ async fn read_file_hashline_mode_windowing_and_observer() {
     assert_eq!(snaps[0].0, "multi.txt");
     assert_eq!(snaps[0].1, "line1\nline2\nline3\nline4\n");
     assert_eq!(snaps[0].2, Some(vec![2, 3]));
+}
+
+#[test]
+fn hashline_numbering_cannot_amplify_many_empty_lines() {
+    let text = "\n".repeat(100_000);
+    let window = format_hashline_window("empty.txt", "ABCD", &text, None, None, 64);
+
+    assert!(window.is_cut);
+    assert!(
+        window.text.len() < 512,
+        "bounded input produced {} bytes of output",
+        window.text.len()
+    );
+    assert!(
+        window
+            .displayed
+            .as_ref()
+            .is_some_and(|lines| lines.len() < 100),
+        "the byte budget must include line-number framing"
+    );
 }
 
 #[tokio::test]

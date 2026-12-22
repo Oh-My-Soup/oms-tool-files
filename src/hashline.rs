@@ -213,11 +213,7 @@ pub(super) fn format_hashline_window(
         };
     }
 
-    let mut lines: Vec<&str> = lf_text.split('\n').collect();
-    if lf_text.ends_with('\n') {
-        let _ = lines.pop();
-    }
-    let total = lines.len();
+    let total = lf_text.lines().count();
     let start_idx = offset_line.unwrap_or(1).saturating_sub(1) as usize;
     let end_idx = match limit_lines {
         Some(limit) => start_idx.saturating_add(limit as usize).min(total),
@@ -231,8 +227,8 @@ pub(super) fn format_hashline_window(
     if start_idx > 0 && start_idx < total {
         out.push_str("\n…");
     }
-    for (idx, line) in lines
-        .iter()
+    for (idx, line) in lf_text
+        .lines()
         .enumerate()
         .skip(start_idx)
         .take(end_idx.saturating_sub(start_idx))
