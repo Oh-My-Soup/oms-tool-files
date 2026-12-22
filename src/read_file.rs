@@ -1,6 +1,6 @@
 //! The `read_file` tool.
 
-use std::sync::Arc;
+use std::{string::FromUtf8Error, sync::Arc};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -233,70 +233,79 @@ async fn execute_read_file(
         ));
     }
 
-    let (raw_bytes, total_size, truncated) = if wants_hashline && offset == 0 {
-        let mut all = Vec::new();
-        let mut cur_offset = 0_u64;
-        let reported_total = loop {
-            let remaining = MAX_HASHLINE_FILE_BYTES.saturating_sub(all.len());
-            let chunk_cap =
-                u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
-                    .unwrap_or(MAX_READ_BYTES_CAP);
-            let resp = ctx
-                .host_caps
-                .fs_read(HostFsReadRequest {
-                    root_handle: root_handle.clone(),
-                    relative_path: relative_path.clone(),
-                    offset: cur_offset,
-                    max_bytes: chunk_cap,
-                    lease_epoch,
-                    policy_epoch,
-                    capability_epoch,
-                })
-                .await?;
-            let reported_total = resp.total_size;
-            let exceeds_limit = usize::try_from(reported_total)
-                .map_or(true, |total| total > MAX_HASHLINE_FILE_BYTES)
-                || all.len().saturating_add(resp.content.len()) > MAX_HASHLINE_FILE_BYTES;
-            if exceeds_limit {
-                if input.hashline == Some(true)
-                    || input.offset_line.is_some()
-                    || input.limit_lines.is_some()
-                {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "file `{}` ({reported_total} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
-                        relative_path.as_str()
-                    )));
-                }
-                all.truncate(max_bytes as usize);
-                break reported_total;
-            }
-            let chunk_len = resp.content.len();
-            all.extend_from_slice(&resp.content);
-            cur_offset = cur_offset.saturating_add(chunk_len as u64);
-            if resp.eof || chunk_len == 0 {
-                break reported_total;
-            }
+    // Hashline output needs the tag of the whole file.
+    let needs_whole_file = wants_hashline && offset == 0;
+    let must_be_hashline =
+        input.hashline == Some(true) || input.offset_line.is_some() || input.limit_lines.is_some();
+    let max_len = max_bytes as usize;
+
+    let mut raw_bytes = Vec::new();
+    let mut truncated;
+    let total_size;
+    loop {
+        let chunk_cap = if needs_whole_file {
+            let remaining = MAX_HASHLINE_FILE_BYTES.saturating_sub(raw_bytes.len());
+            u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
+                .unwrap_or(MAX_READ_BYTES_CAP)
+        } else {
+            max_bytes
         };
-        let trunc = (all.len() as u64) < reported_total;
-        (all, reported_total, trunc)
-    } else {
         let resp = ctx
             .host_caps
             .fs_read(HostFsReadRequest {
-                root_handle,
+                root_handle: root_handle.clone(),
                 relative_path: relative_path.clone(),
-                offset,
-                max_bytes,
+                offset: offset.saturating_add(raw_bytes.len() as u64),
+                max_bytes: chunk_cap,
                 lease_epoch,
                 policy_epoch,
                 capability_epoch,
             })
             .await?;
-        let trunc = !resp.eof;
-        (resp.content, resp.total_size, trunc)
-    };
+        let is_empty_chunk = resp.content.is_empty();
+        raw_bytes.extend_from_slice(&resp.content);
 
-    let bytes_read = raw_bytes.len() as u64;
+        if !needs_whole_file {
+            truncated = !resp.eof;
+            total_size = resp.total_size;
+            break;
+        }
+        let exceeds_limit = usize::try_from(resp.total_size)
+            .map_or(true, |total| total > MAX_HASHLINE_FILE_BYTES)
+            || raw_bytes.len() > MAX_HASHLINE_FILE_BYTES;
+        if exceeds_limit {
+            if must_be_hashline {
+                return Err(SdkError::InvalidArgument(format!(
+                    "file `{}` ({} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
+                    relative_path.as_str(),
+                    resp.total_size
+                )));
+            }
+            raw_bytes.truncate(max_len);
+        }
+        if exceeds_limit || resp.eof || is_empty_chunk {
+            truncated = (raw_bytes.len() as u64) < resp.total_size;
+            total_size = resp.total_size;
+            break;
+        }
+    }
+
+    let mut bytes_read = raw_bytes.len() as u64;
+    let (raw_text, encoding) = match decode_utf8(raw_bytes, truncated) {
+        Ok(text) => {
+            bytes_read = text.len() as u64;
+            (text, "utf-8")
+        }
+        Err(mut raw) => {
+            if raw.len() > max_len {
+                raw.truncate(max_len);
+                bytes_read = raw.len() as u64;
+                truncated = true;
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+            (encoded, "base64")
+        }
+    };
 
     ctx.progress
         .emit(
@@ -305,15 +314,6 @@ async fn execute_read_file(
             Some(total_size),
         )
         .await?;
-
-    let (raw_text, encoding) = match String::from_utf8(raw_bytes) {
-        Ok(utf8) => (utf8, "utf-8"),
-        Err(err) => {
-            let raw = err.into_bytes();
-            let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
-            (encoded, "base64")
-        }
-    };
 
     let full_utf8 = encoding == "utf-8" && offset == 0 && !truncated;
     let mut file_hash_opt: Option<String> = None;
@@ -325,17 +325,23 @@ async fn execute_read_file(
         file_hash_opt = Some(tag.clone());
         if wants_hashline {
             format_label = "hashline";
-            let (formatted, displayed) = format_hashline_window(
+            let window = format_hashline_window(
                 relative_path.as_str(),
                 &tag,
                 &lf_text,
                 input.offset_line,
                 input.limit_lines,
+                max_len,
             );
+            truncated = window.is_cut;
             if let Some(obs) = observer {
-                obs(relative_path.as_str(), &lf_text, displayed.as_deref());
+                obs(
+                    relative_path.as_str(),
+                    &lf_text,
+                    window.displayed.as_deref(),
+                );
             }
-            formatted
+            window.text
         } else {
             if let Some(obs) = observer {
                 obs(relative_path.as_str(), &lf_text, None);
@@ -364,6 +370,22 @@ async fn execute_read_file(
         details_json,
         is_error: false,
         artifacts: Vec::new(),
+    })
+}
+
+/// The text of `bytes`, or the bytes if they are not UTF-8.
+///
+/// If more of the file follows, the last character can be incomplete. It is left out, so that the
+/// next read can start with it.
+fn decode_utf8(bytes: Vec<u8>, more_follows: bool) -> Result<String, Vec<u8>> {
+    String::from_utf8(bytes).or_else(|error| {
+        let complete = error.utf8_error().valid_up_to();
+        let is_cut = error.utf8_error().error_len().is_none();
+        let mut bytes = error.into_bytes();
+        if more_follows && is_cut && complete > 0 {
+            bytes.truncate(complete);
+        }
+        String::from_utf8(bytes).map_err(FromUtf8Error::into_bytes)
     })
 }
 

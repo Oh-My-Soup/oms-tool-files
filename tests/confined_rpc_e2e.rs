@@ -763,7 +763,7 @@ async fn test_2_scenario_7_dual_denial_broker_and_os_confinement() {
         assert!(matches!(err_list_stale, SdkError::CapabilityDenied(_)));
 
         // Verify host-side defense-in-depth: 2x unauthorized-root denials are blocked at the
-        // `RpcToolClient` grant boundary (C1) before reaching `HostCapProxy`, while symlink +
+        // `RpcToolClient` grant boundary before reaching `HostCapProxy`, while symlink +
         // 2x stale-epoch denials (3 total) are enforced inside the broker itself.
         assert_eq!(broker.denied_calls.load(Ordering::Relaxed), 3);
 

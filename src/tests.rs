@@ -12,7 +12,7 @@ use oms_contracts::{
     ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock,
     ContentDigest, ContractSlot, LeaseEpoch, LogicalCallId, ModuleId, ModuleManifest,
     ModuleTransport, PolicyEpoch, PublisherId, ResourceHandleId, SessionId, ToolInvocation,
-    ToolProgressUpdate, TrustClass, TurnId,
+    ToolOutput, ToolProgressUpdate, TrustClass, TurnId,
 };
 use oms_sdk::{
     CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
@@ -492,4 +492,138 @@ async fn read_file_hashline_streams_files_larger_than_single_chunk_cap() {
     assert!(text.starts_with(&format!("[big.txt#{expected_tag}]")));
     assert!(text.contains("9999:line_09999_"));
     assert!(text.contains("10000:line_10000_"));
+}
+
+/// Read `content` as `a.txt` with the extra `arguments`. Returns the output and what the observer
+/// was told.
+async fn read_content(
+    default_hashline: bool,
+    content: &[u8],
+    arguments: serde_json::Value,
+) -> (ToolOutput, Vec<Option<Vec<u32>>>) {
+    let mut proxy = MockHostProxy::new();
+    proxy.files.insert("a.txt".to_owned(), content.to_vec());
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&observed);
+    let tool = ObservableReadFileTool::new()
+        .with_default_hashline(default_hashline)
+        .with_observer(Arc::new(move |_, _, lines| {
+            sink.lock().unwrap().push(lines.map(<[u32]>::to_vec));
+        }));
+    let mut input = serde_json::json!({ "root_handle": "workspace-root", "path": "a.txt" });
+    for (name, value) in arguments.as_object().unwrap() {
+        input[name] = value.clone();
+    }
+    let ctx = ToolExecutionContext {
+        host_caps: Arc::new(proxy),
+        progress: ProgressReporter::noop(LogicalCallId::new(1)),
+        cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    };
+    let output = tool
+        .execute(make_invocation("read_file", input, 5), ctx)
+        .await
+        .unwrap();
+    let observed = observed.lock().unwrap().clone();
+    (output, observed)
+}
+
+fn text_of(output: &ToolOutput) -> &str {
+    match &output.content_blocks[0] {
+        ContentBlock::Text { text } => text,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_is_too_large_for_hashline_starts_with_its_first_bytes() {
+    let content = b"0123456789abcde\n".repeat(MAX_HASHLINE_FILE_BYTES / 16 + 1);
+    let (output, observed) = read_content(true, &content, serde_json::json!({})).await;
+    assert_eq!(output.details_json["format"], "raw");
+    assert_eq!(output.details_json["truncated"], true);
+    assert_eq!(text_of(&output).len(), DEFAULT_MAX_READ_BYTES as usize);
+    assert!(text_of(&output).starts_with("0123456789abcde\n"));
+    assert_eq!(observed.len(), 0);
+}
+
+#[tokio::test]
+async fn max_bytes_limits_hashline_and_base64_output() {
+    let (output, observed) = read_content(
+        true,
+        b"aaaa\nbbbb\ncccc\n",
+        serde_json::json!({ "max_bytes": 9 }),
+    )
+    .await;
+    let tag = compute_hashline_tag("aaaa\nbbbb\ncccc\n");
+    assert_eq!(
+        text_of(&output),
+        format!(
+            "[a.txt#{tag}]\n1:aaaa\n2:bbbb\n… (output limit reached; continue with `offset_line: 3`)"
+        )
+    );
+    assert_eq!(output.details_json["truncated"], true);
+    assert_eq!(observed, [Some(vec![1, 2])]);
+
+    let long_line = "x".repeat(MAX_READ_BYTES_CAP as usize);
+    let (output, observed) = read_content(true, long_line.as_bytes(), serde_json::json!({})).await;
+    assert!(text_of(&output).contains("line 1 has 524288 bytes"));
+    assert_eq!(observed, [Some(Vec::new())]);
+
+    let (output, _) = read_content(true, &[0xff; 100], serde_json::json!({ "max_bytes": 3 })).await;
+    assert_eq!(text_of(&output), "////");
+    assert_eq!(output.details_json["bytes_read"], 3);
+    assert_eq!(output.details_json["truncated"], true);
+}
+
+#[tokio::test]
+async fn a_chunk_ends_between_two_characters() {
+    let content = "aäb".as_bytes();
+    let mut text = String::new();
+    while text.len() < content.len() {
+        let (output, _) = read_content(
+            false,
+            content,
+            serde_json::json!({ "max_bytes": 2, "offset": text.len() }),
+        )
+        .await;
+        assert_eq!(output.details_json["encoding"], "utf-8");
+        assert_eq!(output.details_json["bytes_read"], text_of(&output).len());
+        text.push_str(text_of(&output));
+    }
+    assert_eq!(text, "aäb");
+}
+
+/// Contents and the tag and lines they are read as. The tests of `oms-tool-files` and
+/// `oms-tool-edit` have the same table, because `read_file` gives out the tags that `edit` checks
+/// and the two crates cannot share code.
+const TAGGED_CONTENTS: [(&str, &str, &[&str]); 12] = [
+    ("", "5D05", &[]),
+    ("a", "7456", &["a"]),
+    ("a\n", "9585", &["a"]),
+    ("a\n\n", "4F66", &["a", ""]),
+    ("a\r\nb\r\n", "9A46", &["a", "b"]),
+    ("\u{FEFF}a\r\nb", "6540", &["a", "b"]),
+    ("\u{FEFF}\u{FEFF}a\n", "6132", &["\u{FEFF}a"]),
+    ("a \t\r\nb  \n", "9A46", &["a \t", "b  "]),
+    ("a\rb\r\r\nc", "214A", &["a", "b", "", "c"]),
+    ("\r\n", "D352", &[""]),
+    ("ä€𝄞\u{2028}x\n", "8888", &["ä€𝄞\u{2028}x"]),
+    (
+        "0123456789abcdef  \n0123456789abcdef\t0123456789abcdef\n",
+        "4623",
+        &["0123456789abcdef  ", "0123456789abcdef\t0123456789abcdef"],
+    ),
+];
+
+#[tokio::test]
+async fn tags_and_lines_are_those_of_the_edit_tool() {
+    for (content, tag, lines) in TAGGED_CONTENTS {
+        let (output, _) = read_content(true, content.as_bytes(), serde_json::json!({})).await;
+        let mut expected = format!("[a.txt#{tag}]");
+        for (index, line) in lines.iter().enumerate() {
+            write!(expected, "\n{}:{line}", index + 1).unwrap();
+        }
+        assert_eq!(text_of(&output), expected, "{content:?}");
+        assert_eq!(output.details_json["file_hash"], tag);
+    }
 }

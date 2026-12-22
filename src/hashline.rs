@@ -176,13 +176,24 @@ pub fn compute_hashline_tag(lf_text: &str) -> String {
     format!("{:04X}", hasher.digest() & 0xffff)
 }
 
+/// Numbered lines of a file under its `[PATH#TAG]` header.
+pub(super) struct HashlineWindow {
+    pub(super) text: String,
+    /// The lines that `text` shows, `None` for all lines of the file.
+    pub(super) displayed: Option<Vec<u32>>,
+    /// Whether requested lines are missing because of the byte limit.
+    pub(super) is_cut: bool,
+}
+
+/// Show up to `limit_lines` lines from `offset_line` on, with at most `max_bytes` of their text.
 pub(super) fn format_hashline_window(
     path: &str,
     tag: &str,
     lf_text: &str,
     offset_line: Option<u32>,
     limit_lines: Option<u32>,
-) -> (String, Option<Vec<u32>>) {
+    max_bytes: usize,
+) -> HashlineWindow {
     let header = if path
         .chars()
         .any(|ch| ch.is_whitespace() || ch == '#' || ch == ']' || ch == '"')
@@ -194,7 +205,11 @@ pub(super) fn format_hashline_window(
     };
 
     if lf_text.is_empty() {
-        return (header, Some(Vec::new()));
+        return HashlineWindow {
+            text: header,
+            displayed: Some(Vec::new()),
+            is_cut: false,
+        };
     }
 
     let mut lines: Vec<&str> = lf_text.split('\n').collect();
@@ -208,9 +223,10 @@ pub(super) fn format_hashline_window(
         None => total,
     };
 
-    let windowed = start_idx > 0 || end_idx < total;
     let mut out = header;
     let mut shown = Vec::new();
+    let mut left = max_bytes;
+    let mut is_cut = false;
     if start_idx > 0 && start_idx < total {
         out.push_str("\n…");
     }
@@ -220,18 +236,46 @@ pub(super) fn format_hashline_window(
         .skip(start_idx)
         .take(end_idx.saturating_sub(start_idx))
     {
-        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+        let Some(rest) = left.checked_sub(line.len()) else {
+            push_cut_notice(&mut out, line_no, line.len(), shown.is_empty());
+            is_cut = true;
+            break;
+        };
+        left = rest;
         #[expect(
             clippy::let_underscore_must_use,
             reason = "writing into a String is infallible"
         )]
         let _ = write!(out, "\n{line_no}:{line}");
-        if windowed {
-            shown.push(line_no);
-        }
+        shown.push(line_no);
     }
-    if end_idx < total {
+    if end_idx < total && !is_cut {
         out.push_str("\n…");
     }
-    (out, windowed.then_some(shown))
+    HashlineWindow {
+        text: out,
+        displayed: (shown.len() < total).then_some(shown),
+        is_cut,
+    }
+}
+
+/// Say that the lines from `line_no` on are missing, and how to get them.
+fn push_cut_notice(out: &mut String, line_no: u32, line_len: usize, is_first: bool) {
+    let next_line = line_no.saturating_add(1);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "writing into a String is infallible"
+    )]
+    let _ = if is_first {
+        write!(
+            out,
+            "\n… (line {line_no} has {line_len} bytes, more than `max_bytes` allows; read it with `hashline: false` and a byte `offset`, or skip it with `offset_line: {next_line}`)"
+        )
+    } else {
+        write!(
+            out,
+            "\n… (output limit reached; continue with `offset_line: {line_no}`)"
+        )
+    };
 }
