@@ -6,6 +6,7 @@
 //! and Scenario 9 (Mid-Invocation `HostCall` Callback over Duplex Stdio RPC).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     fs,
@@ -204,16 +205,16 @@ impl HostCapProxy for BrokerHostCapProxy {
         })?;
         let total_size = file
             .metadata()
-            .map_err(|e| SdkError::Internal(format!("stat file failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("stat file failed: {error}")))?
             .len();
         file.seek(SeekFrom::Start(req.offset))
-            .map_err(|e| SdkError::Internal(format!("seek failed: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("seek failed: {error}")))?;
 
         let read_cap = (max_bytes as u64).saturating_add(1);
         let mut buf = Vec::new();
         file.take(read_cap)
             .read_to_end(&mut buf)
-            .map_err(|e| SdkError::Internal(format!("read failed: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("read failed: {error}")))?;
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
@@ -249,10 +250,10 @@ impl HostCapProxy for BrokerHostCapProxy {
         let entries = page
             .entries
             .into_iter()
-            .map(|e| HostFsDirEntry {
-                name: e.name,
-                is_dir: e.kind == EntryKind::Directory,
-                byte_size: e.size_bytes.unwrap_or(0),
+            .map(|entry| HostFsDirEntry {
+                name: entry.name,
+                is_dir: entry.kind == EntryKind::Directory,
+                byte_size: entry.size_bytes.unwrap_or(0),
             })
             .collect();
 
@@ -266,8 +267,8 @@ impl HostCapProxy for BrokerHostCapProxy {
 fn zero_fs_policy(domain: &str) -> ConfinementPolicy {
     let policy = ConfinementPolicy::new(tool_bin(), domain);
     // Explicitly enforce zero direct workspace filesystem visibility, no network, no subprocesses.
-    assert!(policy.read_only_paths.is_empty());
-    assert!(policy.read_write_paths.is_empty());
+    assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+    assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
     assert!(!policy.allow_network);
     assert!(!policy.allow_subprocess);
     policy
@@ -388,7 +389,7 @@ async fn test_1_authorized_brokered_read_and_list() {
 
     // 1. list_tools returns read_file & list_dir with proper descriptors
     let tools = client.list_tools().await.expect("list_tools must succeed");
-    let tool_ids: Vec<&str> = tools.iter().map(|t| t.tool_id.as_str()).collect();
+    let tool_ids: Vec<&str> = tools.iter().map(|tool| tool.tool_id.as_str()).collect();
     assert_eq!(tool_ids, vec!["list_dir", "read_file"]);
     for desc in &tools {
         assert_eq!(desc.scheduling_class, SchedulingClass::Read);
@@ -552,7 +553,7 @@ async fn test_1_authorized_brokered_read_and_list() {
         .as_array()
         .expect("entries array")
         .iter()
-        .map(|e| e["name"].as_str().unwrap())
+        .map(|entry| entry["name"].as_str().unwrap())
         .collect();
     assert_eq!(root_names, vec!["README.md", "binary.dat", "nested"]);
 

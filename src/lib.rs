@@ -113,6 +113,10 @@ pub struct ReadFileTool;
 
 #[async_trait]
 impl Tool for ReadFileTool {
+    #[expect(
+        clippy::expect_used,
+        reason = "DEFAULT_ROOT_HANDLE is a constant valid handle id"
+    )]
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             tool_id: "read_file".to_owned(),
@@ -177,7 +181,9 @@ impl Tool for ReadFileTool {
         }
 
         let input: ReadFileInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid read_file arguments: {e}")))?;
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid read_file arguments: {error}"))
+            })?;
 
         let root_handle = ResourceHandleId::new(input.root_handle)?;
         let relative_path = RelativeResourcePath::parse(&input.path)?;
@@ -286,6 +292,10 @@ pub struct ListDirTool;
 
 #[async_trait]
 impl Tool for ListDirTool {
+    #[expect(
+        clippy::expect_used,
+        reason = "DEFAULT_ROOT_HANDLE is a constant valid handle id"
+    )]
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             tool_id: "list_dir".to_owned(),
@@ -344,7 +354,9 @@ impl Tool for ListDirTool {
         }
 
         let input: ListDirInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid list_dir arguments: {e}")))?;
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid list_dir arguments: {error}"))
+            })?;
 
         let root_handle = ResourceHandleId::new(input.root_handle)?;
         let relative_path = match input.path {
@@ -519,6 +531,10 @@ mod tests {
             let Some(bytes) = self.files.get(req.relative_path.as_str()) else {
                 return Err(SdkError::NotFound(req.relative_path.as_str().to_owned()));
             };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test mock; offsets are tiny literals"
+            )]
             let start = (req.offset as usize).min(bytes.len());
             let end = start
                 .saturating_add(req.max_bytes as usize)

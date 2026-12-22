@@ -8,6 +8,10 @@
 //! even if a compromised or buggy tool bypasses the Host Capability Broker.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stderr,
+    reason = "startup and exit diagnostics go to stderr; stdout carries only RPC frames"
+)]
 
 use std::{env, process::ExitCode, time::Duration};
 
@@ -64,13 +68,17 @@ where
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
     Ok(ConnectionEpoch::new(val))
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "probe mode prints its result and exits without serving RPC"
+)]
 fn run_probe_direct_read(path: &str) -> ExitCode {
     match std::fs::read_to_string(path) {
         Ok(content) => {
@@ -86,7 +94,7 @@ fn run_probe_direct_read(path: &str) -> ExitCode {
             );
             let code = u8::try_from(errno)
                 .ok()
-                .filter(|&c| (1..=125).contains(&c))
+                .filter(|&status| (1..=125).contains(&status))
                 .unwrap_or(1);
             ExitCode::from(code)
         }
@@ -95,7 +103,7 @@ fn run_probe_direct_read(path: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let mode = match parse_cli_args(env::args()) {
-        Ok(m) => m,
+        Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("oms-tool-files: {msg}");
             return ExitCode::from(2);
@@ -137,7 +145,7 @@ mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
+        list.iter().map(|item| (*item).to_owned()).collect()
     }
 
     #[test]
