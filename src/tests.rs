@@ -591,8 +591,15 @@ async fn max_bytes_limits_hashline_and_base64_output() {
 
     let long_line = "x".repeat(MAX_READ_BYTES_CAP as usize);
     let (output, observed) = read_content(true, long_line.as_bytes(), serde_json::json!({})).await;
-    assert!(text_of(&output).contains("line 1 has 524288 bytes"));
+    assert!(text_of(&output).contains("line 1 needs 524291 bytes with its number"));
     assert_eq!(observed, [Some(Vec::new())]);
+
+    // The line itself is within the limit, but not with its number.
+    let (output, _) = read_content(true, b"abc\n", serde_json::json!({ "max_bytes": 4 })).await;
+    assert!(text_of(&output).contains("line 1 needs 6 bytes with its number"));
+    let almost = "x".repeat(DEFAULT_MAX_READ_BYTES as usize - 2);
+    let (output, _) = read_content(true, almost.as_bytes(), serde_json::json!({})).await;
+    assert!(text_of(&output).contains("line 1 needs 262145 bytes with its number"));
 
     let (output, _) = read_content(true, &[0xff; 100], serde_json::json!({ "max_bytes": 3 })).await;
     assert_eq!(text_of(&output), "////");

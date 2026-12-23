@@ -243,9 +243,10 @@ pub(super) fn format_hashline_window(
             reason = "writing into a String is infallible"
         )]
         let _ = write!(out, "\n{line_no}:{line}");
-        let Some(rest) = left.checked_sub(out.len().saturating_sub(row_start)) else {
+        let row_len = out.len().saturating_sub(row_start);
+        let Some(rest) = left.checked_sub(row_len) else {
             out.truncate(row_start);
-            push_cut_notice(&mut out, line_no, line.len(), shown.is_empty());
+            push_cut_notice(&mut out, line_no, row_len, shown.is_empty());
             is_cut = true;
             break;
         };
@@ -262,8 +263,9 @@ pub(super) fn format_hashline_window(
     }
 }
 
-/// Say that the lines from `line_no` on are missing, and how to get them.
-fn push_cut_notice(out: &mut String, line_no: u32, line_len: usize, is_first: bool) {
+/// Say that the lines from `line_no` on are missing, and how to get them. `row_len` is the size of
+/// that line with its number and line break.
+fn push_cut_notice(out: &mut String, line_no: u32, row_len: usize, is_first: bool) {
     let next_line = line_no.saturating_add(1);
     #[expect(
         clippy::let_underscore_must_use,
@@ -272,7 +274,7 @@ fn push_cut_notice(out: &mut String, line_no: u32, line_len: usize, is_first: bo
     let _ = if is_first {
         write!(
             out,
-            "\n… (line {line_no} has {line_len} bytes, more than `max_bytes` allows; read it with `hashline: false` and a byte `offset`, or skip it with `offset_line: {next_line}`)"
+            "\n… (line {line_no} needs {row_len} bytes with its number, more than `max_bytes` allows; read it with `hashline: false` and a byte `offset`, or skip it with `offset_line: {next_line}`)"
         )
     } else {
         write!(
