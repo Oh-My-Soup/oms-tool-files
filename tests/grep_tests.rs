@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -224,10 +225,16 @@ impl HostCapProxy for MockGrepBroker {
 struct SafeDirMinimalBroker {
     allowed_root: ResourceHandleId,
     safe_dir: Arc<SafeDir>,
-    expected_lease: LeaseEpoch,
+    expected_lease: AtomicU64,
     expected_policy: PolicyEpoch,
     expected_capability: CapabilityEpoch,
     allow_fs_read: bool,
+    max_read_bytes: Option<u32>,
+    denied_extensions: Vec<String>,
+    denied_list_dirs: Vec<String>,
+    denied_read_paths: Vec<String>,
+    rotate_lease_after_reads: Option<u64>,
+    fs_read_calls: AtomicU64,
 }
 
 impl SafeDirMinimalBroker {
@@ -241,10 +248,16 @@ impl SafeDirMinimalBroker {
         Self {
             allowed_root: ResourceHandleId::new(allowed_root).unwrap(),
             safe_dir,
-            expected_lease: LeaseEpoch::new(lease),
+            expected_lease: AtomicU64::new(lease),
             expected_policy: PolicyEpoch::new(policy),
             expected_capability: CapabilityEpoch::new(capability),
             allow_fs_read: true,
+            max_read_bytes: None,
+            denied_extensions: Vec::new(),
+            denied_list_dirs: Vec::new(),
+            denied_read_paths: Vec::new(),
+            rotate_lease_after_reads: None,
+            fs_read_calls: AtomicU64::new(0),
         }
     }
 
@@ -258,7 +271,8 @@ impl SafeDirMinimalBroker {
         if root_handle != &self.allowed_root {
             return Err(SdkError::CapabilityDenied("unauthorized root".into()));
         }
-        if lease_epoch != self.expected_lease {
+        let live_lease = LeaseEpoch::new(self.expected_lease.load(Ordering::Relaxed));
+        if lease_epoch != live_lease {
             return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
         }
         if policy_epoch != self.expected_policy {
@@ -296,17 +310,76 @@ impl HostCapProxy for SafeDirMinimalBroker {
             req.policy_epoch,
             req.capability_epoch,
         )?;
+        let call_no = self.fs_read_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(limit) = self.rotate_lease_after_reads {
+            if call_no >= limit {
+                self.expected_lease.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if !self.allow_fs_read {
             return Err(SdkError::CapabilityDenied("fs_read denied".into()));
         }
-        let bounded = self
+        if let Some(max_cap) = self.max_read_bytes {
+            if req.max_bytes == 0 || req.max_bytes > max_cap {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "fs_read max_bytes {} exceeds broker limit {max_cap}",
+                    req.max_bytes
+                )));
+            }
+        }
+        let rel = req.relative_path.as_str();
+        if self.denied_read_paths.iter().any(|denied| denied == rel) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "fs_read denied for `{rel}`"
+            )));
+        }
+        if self
+            .denied_extensions
+            .iter()
+            .any(|ext| rel.ends_with(ext.as_str()))
+        {
+            return Err(SdkError::CapabilityDenied(format!(
+                "fs_read extension denied for `{rel}`"
+            )));
+        }
+        if req.offset == 0 {
+            let bounded = self
+                .safe_dir
+                .read_file_bounded(rel, req.max_bytes as usize)
+                .map_err(map_safe_err)?;
+            return Ok(HostFsReadResponse {
+                content: bounded.bytes,
+                eof: !bounded.truncated,
+                total_size: bounded.total_size_bytes,
+            });
+        }
+        let mut file = self
             .safe_dir
-            .read_file_bounded(req.relative_path.as_str(), req.max_bytes as usize)
+            .open_file_readonly(rel)
             .map_err(map_safe_err)?;
+        let total_size = file
+            .metadata()
+            .map_err(|err| SdkError::Internal(err.to_string()))?
+            .len();
+        if req.offset >= total_size {
+            return Ok(HostFsReadResponse {
+                content: Vec::new(),
+                eof: true,
+                total_size,
+            });
+        }
+        file.seek(SeekFrom::Start(req.offset))
+            .map_err(|err| SdkError::Internal(err.to_string()))?;
+        let mut content = Vec::new();
+        file.take(u64::from(req.max_bytes).saturating_add(1))
+            .read_to_end(&mut content)
+            .map_err(|err| SdkError::Internal(err.to_string()))?;
+        let truncated = content.len() > req.max_bytes as usize;
+        content.truncate(req.max_bytes as usize);
         Ok(HostFsReadResponse {
-            content: bounded.bytes,
-            eof: !bounded.truncated,
-            total_size: bounded.total_size_bytes,
+            content,
+            eof: !truncated,
+            total_size,
         })
     }
 
@@ -317,9 +390,15 @@ impl HostCapProxy for SafeDirMinimalBroker {
             req.policy_epoch,
             req.capability_epoch,
         )?;
+        let rel = req.relative_path.as_str();
+        if self.denied_list_dirs.iter().any(|denied| denied == rel) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "fs_list denied for `{rel}`"
+            )));
+        }
         let listing = self
             .safe_dir
-            .list_dir_page_bounded(req.relative_path.as_str(), req.max_entries as usize)
+            .list_dir_page_bounded(rel, req.max_entries as usize)
             .map_err(map_safe_err)?;
         Ok(HostFsListResponse {
             entries: listing
@@ -1154,4 +1233,346 @@ async fn grep_bounds_minified_lines_total_output_bytes_and_cumulative_file_loads
             <= (MAX_GREP_TOTAL_FILE_TEXT_BYTES + 1024 * 1024) as u64,
         "broker fs_read bytes exceeded cumulative cap"
     );
+}
+
+/// Broker that allows `fs_list` and `fs_read` while implementing and explicitly denying `fs_grep`
+/// by policy (modeling extension-restricted grants under `authorize_fs_grep`).
+struct PolicyDenyingGrepBroker {
+    allowed_root: ResourceHandleId,
+    safe_dir: Arc<SafeDir>,
+    expected_lease: LeaseEpoch,
+    expected_policy: PolicyEpoch,
+    expected_capability: CapabilityEpoch,
+    fs_read_calls: AtomicU64,
+}
+
+impl PolicyDenyingGrepBroker {
+    fn new(allowed_root: &str, safe_dir: Arc<SafeDir>, lease: u64) -> Self {
+        Self {
+            allowed_root: ResourceHandleId::new(allowed_root).unwrap(),
+            safe_dir,
+            expected_lease: LeaseEpoch::new(lease),
+            expected_policy: PolicyEpoch::initial(),
+            expected_capability: CapabilityEpoch::initial(),
+            fs_read_calls: AtomicU64::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for PolicyDenyingGrepBroker {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.fs_read_calls.fetch_add(1, Ordering::Relaxed);
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if req.lease_epoch != self.expected_lease
+            || req.policy_epoch != self.expected_policy
+            || req.capability_epoch != self.expected_capability
+        {
+            return Err(SdkError::StaleEpoch("stale epoch".into()));
+        }
+        let bounded = self
+            .safe_dir
+            .read_file_bounded(req.relative_path.as_str(), req.max_bytes as usize)
+            .map_err(map_safe_err)?;
+        Ok(HostFsReadResponse {
+            content: bounded.bytes,
+            eof: !bounded.truncated,
+            total_size: bounded.total_size_bytes,
+        })
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if req.lease_epoch != self.expected_lease
+            || req.policy_epoch != self.expected_policy
+            || req.capability_epoch != self.expected_capability
+        {
+            return Err(SdkError::StaleEpoch("stale epoch".into()));
+        }
+        let listing = self
+            .safe_dir
+            .list_dir_page_bounded(req.relative_path.as_str(), req.max_entries as usize)
+            .map_err(map_safe_err)?;
+        Ok(HostFsListResponse {
+            entries: listing
+                .entries
+                .into_iter()
+                .map(|entry| oms_sdk::HostFsDirEntry {
+                    name: entry.name,
+                    is_dir: entry.kind == oms_platform_fs_safe::EntryKind::Directory,
+                    byte_size: entry.size_bytes.unwrap_or(0),
+                })
+                .collect(),
+            truncated: listing.truncated,
+        })
+    }
+
+    async fn fs_grep(&self, _req: HostFsGrepRequest) -> Result<HostFsGrepResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_grep denied by extension-restricted policy".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn grep_confined_local_eliminates_fs_read_content_oracle_on_global_and_extension_denials() {
+    let dir = TempWorkspace::new("grep-no-oracle");
+    fs::create_dir_all(dir.path().join("src/deep")).unwrap();
+    fs::create_dir_all(dir.path().join("private")).unwrap();
+    fs::write(dir.path().join("src/public.rs"), "pub fn public_api() {}\n").unwrap();
+    fs::write(
+        dir.path().join("src/deep/nested.rs"),
+        "pub fn nested_fn() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("secret.key"),
+        "SECRET_API_KEY=alpha_beta_gamma\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("private/vault.txt"),
+        "VAULT_SECRET=top_secret\n",
+    )
+    .unwrap();
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+
+    let direct_tool = GrepTool::new().with_direct_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let fallback_tool = GrepTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+
+    for tool in [&direct_tool, &fallback_tool] {
+        // 1. Global `allow_fs_read: false`: BOTH matching and non-matching patterns fail closed
+        //    with `CapabilityDenied` (eliminating the byte-by-byte content-existence oracle).
+        let mut no_read = SafeDirMinimalBroker::new("workspace", Arc::clone(&safe_dir), 5, 1, 1);
+        no_read.allow_fs_read = false;
+        let no_read = Arc::new(no_read);
+        for pattern in ["SECRET_API_KEY", "PATTERN_ABSENT_EVERYWHERE"] {
+            let err = tool
+                .execute(
+                    make_invocation(serde_json::json!({ "pattern": pattern }), 5),
+                    make_ctx(no_read.clone()),
+                )
+                .await
+                .expect_err("allow_fs_read=false must fail closed for all patterns");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for {pattern}, got {err:?}"
+            );
+        }
+
+        // 2. Extension-restricted `fs_read`: denying `.key` fails identically for matching and
+        //    non-matching patterns when scanning all files, while narrowing `glob` to `*.rs`
+        //    succeeds cleanly without touching `.key`.
+        let mut deny_key = SafeDirMinimalBroker::new("workspace", Arc::clone(&safe_dir), 5, 1, 1);
+        deny_key.denied_extensions.push(".key".to_owned());
+        let deny_key = Arc::new(deny_key);
+        for pattern in ["alpha_beta_gamma", "NON_EXISTENT_NEEDLE"] {
+            let err = tool
+                .execute(
+                    make_invocation(serde_json::json!({ "pattern": pattern }), 5),
+                    make_ctx(deny_key.clone()),
+                )
+                .await
+                .expect_err("denied extension must fail closed regardless of regex match");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for {pattern}, got {err:?}"
+            );
+        }
+        let rs_only = tool
+            .execute(
+                make_invocation(
+                    serde_json::json!({ "pattern": "public_api", "glob": "*.rs" }),
+                    5,
+                ),
+                make_ctx(deny_key),
+            )
+            .await
+            .expect("glob narrowed to readable .rs files must succeed");
+        assert_eq!(rs_only.details_json["match_count"], 1);
+        assert_eq!(rs_only.details_json["matches"][0]["path"], "src/public.rs");
+
+        // 3. Denied nested subdirectory `src/deep` fails closed before opening `src/deep`.
+        let mut deny_deep = SafeDirMinimalBroker::new("workspace", Arc::clone(&safe_dir), 5, 1, 1);
+        deny_deep.denied_list_dirs.push("src/deep".to_owned());
+        let err = tool
+            .execute(
+                make_invocation(serde_json::json!({ "pattern": "nested_fn" }), 5),
+                make_ctx(Arc::new(deny_deep)),
+            )
+            .await
+            .expect_err("denied depth-2 directory must fail closed");
+        assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    }
+}
+
+#[tokio::test]
+async fn grep_confined_local_enforces_broker_max_read_bytes_and_revalidates_epoch_on_context_read()
+{
+    let dir = TempWorkspace::new("grep-max-read-and-epoch");
+    fs::create_dir_all(dir.path().join("ignored")).unwrap();
+    fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+    fs::write(
+        dir.path().join("doc.txt"),
+        "before line\nMATCH_ME_TOKEN\nafter line\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("ignored/secret.txt"),
+        "IGNORED_SECRET_VALUE\n",
+    )
+    .unwrap();
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+
+    let direct_tool = GrepTool::new().with_direct_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let fallback_tool = GrepTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+
+    for tool in [&direct_tool, &fallback_tool] {
+        // 1. Broker `max_read_bytes` cap smaller than chunk read size fails closed (no `max_bytes: 1`
+        //    probe bypass + direct 4 MiB `SafeDir` read).
+        let mut capped_broker =
+            SafeDirMinimalBroker::new("workspace", Arc::clone(&safe_dir), 5, 1, 1);
+        capped_broker.max_read_bytes = Some(1024);
+        let capped_broker = Arc::new(capped_broker);
+        for args in [
+            serde_json::json!({ "pattern": "MATCH_ME_TOKEN" }),
+            serde_json::json!({ "path": "doc.txt", "pattern": "MATCH_ME_TOKEN" }),
+        ] {
+            let err = tool
+                .execute(
+                    make_invocation(args.clone(), 5),
+                    make_ctx(capped_broker.clone()),
+                )
+                .await
+                .expect_err("broker max_read_bytes denial must fail closed");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for {args}, got {err:?}"
+            );
+        }
+
+        // 2. Rotating the live lease epoch after the initial scan read causes the second read
+        //    (for `context_lines: 1`) to fail closed with `StaleEpoch`, proving context/provenance
+        //    text is fetched via `ctx.host_caps.fs_read` rather than directly from `SafeDir`.
+        let mut rotating_broker =
+            SafeDirMinimalBroker::new("workspace", Arc::clone(&safe_dir), 5, 1, 1);
+        rotating_broker.rotate_lease_after_reads = Some(1);
+        let err = tool
+            .execute(
+                make_invocation(
+                    serde_json::json!({
+                        "path": "doc.txt",
+                        "pattern": "MATCH_ME_TOKEN",
+                        "context_lines": 1
+                    }),
+                    5,
+                ),
+                make_ctx(Arc::new(rotating_broker)),
+            )
+            .await
+            .expect_err("stale epoch on second context read must fail closed");
+        assert!(matches!(err, SdkError::StaleEpoch(_)));
+
+        // 3. Zero-hit `.gitignore` hint probe must NOT leak matches from gitignored files denied
+        //    by `fs_read`, while primary search on readable non-ignored files still succeeds.
+        let mut deny_ignored =
+            SafeDirMinimalBroker::new("workspace", Arc::clone(&safe_dir), 5, 1, 1);
+        deny_ignored
+            .denied_read_paths
+            .push("ignored/secret.txt".to_owned());
+        let out = tool
+            .execute(
+                make_invocation(serde_json::json!({ "pattern": "IGNORED_SECRET_VALUE" }), 5),
+                make_ctx(Arc::new(deny_ignored)),
+            )
+            .await
+            .expect("zero-hit search with denied gitignored file must not fail primary search");
+        assert_eq!(out.details_json["match_count"], 0);
+        assert!(
+            out.details_json.get("gitignore_fallback_hint").is_none(),
+            "denied gitignored file must not surface a fallback hint"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grep_fallback_never_bypasses_broker_fs_grep_policy_denial_with_gitignore_or_hidden_flags()
+{
+    let dir = TempWorkspace::new("grep-policy-denial");
+    fs::write(dir.path().join(".env"), "SECRET_ENV=1\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+    fs::write(dir.path().join("app.log"), "SECRET_LOG=2\n").unwrap();
+    fs::write(dir.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+
+    let fallback_tool = GrepTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let denying_broker = Arc::new(PolicyDenyingGrepBroker::new("workspace", safe_dir, 5));
+
+    // Passing `respect_gitignore: false` and/or `include_hidden: true` MUST still call
+    // `HostCapProxy::fs_grep` and propagate its policy denial rather than falling back locally.
+    for args in [
+        serde_json::json!({ "pattern": "ok" }),
+        serde_json::json!({ "pattern": "SECRET_LOG", "respect_gitignore": false }),
+        serde_json::json!({ "pattern": "SECRET_ENV", "include_hidden": true }),
+        serde_json::json!({
+            "pattern": "SECRET",
+            "respect_gitignore": false,
+            "include_hidden": true
+        }),
+    ] {
+        let err = fallback_tool
+            .execute(
+                make_invocation(args.clone(), 5),
+                make_ctx(denying_broker.clone()),
+            )
+            .await
+            .expect_err("FallbackWhenUnsupported must propagate broker fs_grep policy denial");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(ref msg) if msg.contains("extension-restricted policy")),
+            "expected broker policy denial for {args}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        denying_broker.fs_read_calls.load(Ordering::Relaxed),
+        0,
+        "denied fs_grep must never fall through to local fs_read scanning"
+    );
+
+    // Against an active broker that implements and allows `fs_grep`, `FallbackWhenUnsupported`
+    // rejects `respect_gitignore: false` and `include_hidden: true` rather than bypassing it.
+    let mut active_broker = MockGrepBroker::new("workspace", 5);
+    active_broker.insert("lib.rs", "pub fn ok() {}\n");
+    let active_broker = Arc::new(active_broker);
+    for args in [
+        serde_json::json!({ "pattern": "SECRET_LOG", "respect_gitignore": false }),
+        serde_json::json!({ "pattern": "SECRET_ENV", "include_hidden": true }),
+    ] {
+        let err = fallback_tool
+            .execute(
+                make_invocation(args.clone(), 5),
+                make_ctx(active_broker.clone()),
+            )
+            .await
+            .expect_err("FallbackWhenUnsupported must not bypass an active fs_grep broker");
+        assert!(matches!(err, SdkError::InvalidArgument(_)));
+    }
 }

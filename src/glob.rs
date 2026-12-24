@@ -12,10 +12,7 @@ use oms_contracts::{
     FsConstraints, LeaseEpoch, MountMode, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_platform_fs_safe::{
-    DEFAULT_WALK_MAX_DEPTH, EntryKind, FsSafeError, SafeDir, WalkConfig, WalkLimitReason,
-    walk_confined,
-};
+use oms_platform_fs_safe::{EntryKind, FsSafeError, SafeDir, WalkLimitReason};
 use oms_sdk::{
     HostFsEntryKind, HostFsGlobRequest, HostFsListRequest, HostFsStatRequest, SdkError, Tool,
     ToolExecutionContext, fs_grant::authorize_fs_glob,
@@ -25,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     DEFAULT_ROOT_HANDLE, extract_fencing_epochs,
     glob_filter::{
-        GlobFilterSet, has_hidden_component, strip_scope_prefix, top_level_sibling_exclusions,
+        AuthorizedWalkParams, GlobFilterSet, has_hidden_component, strip_scope_prefix,
+        walk_confined_authorized,
     },
     resolve_root_handle, workspace_read,
 };
@@ -368,38 +366,37 @@ impl Tool for GlobTool {
         let registered_local = self.confined_roots.get(&root_handle);
         let epochs = (lease_epoch, policy_epoch, capability_epoch);
         let mut outcome = match registered_local {
-            Some(local) if local.mode == ConfinedRootMode::Direct || !respect_gitignore => {
+            Some(local) if local.mode == ConfinedRootMode::Direct => {
                 authorize_local_glob(&invocation, &ctx, &root_handle, &relative_path, epochs)
                     .await?;
-                let local_outcome = run_local_confined_glob(
+                run_local_confined_glob(
+                    &ctx,
+                    &root_handle,
                     &local.dir,
                     &relative_path,
                     &filter_set,
                     include_hidden,
                     respect_gitignore,
                     file_type,
-                )?;
-                verify_nested_list_authority(
-                    &ctx,
-                    &root_handle,
-                    &relative_path,
-                    &local_outcome.entries,
                     epochs,
                 )
-                .await?;
-                local_outcome
+                .await?
             }
             maybe_local => {
-                if !respect_gitignore {
+                if !respect_gitignore && maybe_local.is_none() {
                     return Err(SdkError::InvalidArgument(
                         "glob `respect_gitignore: false` is not supported in brokered-only mode because HostFsGlobRequest enforces `.gitignore` rules; register a confined root or omit `respect_gitignore`"
                             .into(),
                     ));
                 }
                 let broker_pattern = filter_set.broker_glob_pattern();
-                let fetch_limit = max_results
-                    .saturating_mul(2)
-                    .clamp(200, BROKER_GLOB_FETCH_CAP);
+                let fetch_limit = if respect_gitignore {
+                    max_results
+                        .saturating_mul(2)
+                        .clamp(200, BROKER_GLOB_FETCH_CAP)
+                } else {
+                    1
+                };
                 let broker_result = ctx
                     .host_caps
                     .fs_glob(HostFsGlobRequest {
@@ -416,6 +413,12 @@ impl Tool for GlobTool {
 
                 match broker_result {
                     Ok(resp) => {
+                        if !respect_gitignore {
+                            return Err(SdkError::InvalidArgument(
+                                "glob `respect_gitignore: false` is not supported when the active broker handles `fs_glob` because HostFsGlobRequest enforces `.gitignore` rules; omit `respect_gitignore` or register a direct confined root"
+                                    .into(),
+                            ));
+                        }
                         run_broker_glob_postprocess(
                             resp,
                             &ctx,
@@ -438,23 +441,18 @@ impl Tool for GlobTool {
                                 epochs,
                             )
                             .await?;
-                            let local_outcome = run_local_confined_glob(
+                            run_local_confined_glob(
+                                &ctx,
+                                &root_handle,
                                 &local.dir,
                                 &relative_path,
                                 &filter_set,
                                 include_hidden,
                                 respect_gitignore,
                                 file_type,
-                            )?;
-                            verify_nested_list_authority(
-                                &ctx,
-                                &root_handle,
-                                &relative_path,
-                                &local_outcome.entries,
                                 epochs,
                             )
-                            .await?;
-                            local_outcome
+                            .await?
                         } else {
                             return Err(err);
                         }
@@ -679,50 +677,20 @@ async fn authorize_local_glob(
         .map(|_| ())
 }
 
-async fn verify_nested_list_authority(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "authorized local confined glob takes explicit bounded parameters without ambient state"
+)]
+async fn run_local_confined_glob(
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
-    scope_dir: &RelativeResourcePath,
-    entries: &[RankedGlobEntry],
-    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
-) -> Result<(), SdkError> {
-    let nested_dir = entries.iter().find_map(|entry| {
-        let rel_under_scope = strip_scope_prefix(scope_dir, &entry.relative_path)?;
-        let (first_child, _) = rel_under_scope.split_once('/')?;
-        let full_dir = if scope_dir.is_root() {
-            first_child.to_owned()
-        } else {
-            format!("{}/{first_child}", scope_dir.as_str())
-        };
-        RelativeResourcePath::parse(&full_dir).ok()
-    });
-    let Some(subdir) = nested_dir else {
-        return Ok(());
-    };
-    match ctx
-        .host_caps
-        .fs_list(HostFsListRequest {
-            root_handle: root_handle.clone(),
-            relative_path: subdir,
-            max_entries: 1,
-            lease_epoch: epochs.0,
-            policy_epoch: epochs.1,
-            capability_epoch: epochs.2,
-        })
-        .await
-    {
-        Ok(_) | Err(SdkError::NotFound(_)) => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-fn run_local_confined_glob(
     safe_dir: &SafeDir,
     scope_dir: &RelativeResourcePath,
     filter_set: &GlobFilterSet,
     include_hidden: bool,
     respect_gitignore: bool,
     file_type: GlobFileType,
+    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
 ) -> Result<GlobSearchOutcome, SdkError> {
     if !scope_dir.is_root() {
         let info = safe_dir
@@ -736,21 +704,26 @@ fn run_local_confined_glob(
         }
     }
 
-    let mut exclude_patterns = top_level_sibling_exclusions(safe_dir, scope_dir);
-    if scope_dir.is_root() {
-        exclude_patterns.extend(filter_set.walk_exclude_patterns());
-    }
-
-    let config = WalkConfig {
-        max_depth: DEFAULT_WALK_MAX_DEPTH,
-        max_entries: LOCAL_WALK_MAX_ENTRIES,
-        follow_symlinks: false,
-        include_hidden,
-        exclude_patterns,
-        respect_gitignore_names: respect_gitignore,
+    let walk_excludes = if scope_dir.is_root() {
+        filter_set.walk_exclude_patterns()
+    } else {
+        Vec::new()
     };
 
-    let report = walk_confined(safe_dir, &config).map_err(map_fs_safe_error)?;
+    let report = walk_confined_authorized(
+        ctx,
+        safe_dir,
+        &AuthorizedWalkParams {
+            root_handle,
+            scope_dir,
+            exclude_patterns: &walk_excludes,
+            include_hidden,
+            respect_gitignore,
+            max_entries: LOCAL_WALK_MAX_ENTRIES,
+            epochs,
+        },
+    )
+    .await?;
     let mut entries = Vec::new();
     let mut ranked_by_mtime = false;
 

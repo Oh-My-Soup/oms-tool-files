@@ -732,17 +732,43 @@ async fn glob_brokered_only_rejects_respect_gitignore_false_while_confined_root_
         .expect_err("brokered-only glob must reject respect_gitignore: false");
     assert!(matches!(err, SdkError::InvalidArgument(_)));
 
-    // With a confined root registered in FallbackWhenUnsupported mode + authorized broker,
-    // `respect_gitignore: false` routes through authorized confined walk and finds ignored files.
+    // With a confined root registered in FallbackWhenUnsupported mode + a broker that does NOT
+    // implement `fs_glob`, `respect_gitignore: false` falls back to the authorized confined walk
+    // and finds ignored files.
     let dir = TempWorkspace::new("gitignore-fallback");
     fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
     fs::write(dir.path().join("app.log"), "log\n").unwrap();
     let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
-    let auth_broker = Arc::new(MockGlobBroker::new("workspace", 5));
-    let tool =
-        GlobTool::new().with_confined_root(ResourceHandleId::new("workspace").unwrap(), safe_dir);
+    let list_only_broker = Arc::new(MinimalListOnlyBroker::new("workspace", 5, 1, 1));
+    let fallback_tool = GlobTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
 
-    let out = tool
+    let out = fallback_tool
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "pattern": "*.log",
+                    "respect_gitignore": false,
+                    "file_type": "file"
+                }),
+                5,
+            ),
+            make_ctx(list_only_broker),
+        )
+        .await
+        .expect("fallback confined-root glob must honor respect_gitignore: false when fs_glob is unsupported");
+    assert_eq!(out.details_json["respect_gitignore"], false);
+    assert_eq!(out.details_json["entry_count"], 1);
+    assert_eq!(out.details_json["entries"][0]["path"], "app.log");
+
+    // In Direct mode (`with_direct_confined_root`), `respect_gitignore: false` also succeeds
+    // through the authorized confined walk.
+    let direct_tool = GlobTool::new()
+        .with_direct_confined_root(ResourceHandleId::new("workspace").unwrap(), safe_dir);
+    let auth_broker = Arc::new(MockGlobBroker::new("workspace", 5));
+    let direct_out = direct_tool
         .execute(
             make_invocation(
                 serde_json::json!({
@@ -755,10 +781,262 @@ async fn glob_brokered_only_rejects_respect_gitignore_false_while_confined_root_
             make_ctx(auth_broker),
         )
         .await
-        .expect("confined-root glob must honor respect_gitignore: false");
-    assert_eq!(out.details_json["respect_gitignore"], false);
-    assert_eq!(out.details_json["entry_count"], 1);
-    assert_eq!(out.details_json["entries"][0]["path"], "app.log");
+        .expect("direct confined-root glob must honor respect_gitignore: false");
+    assert_eq!(direct_out.details_json["respect_gitignore"], false);
+    assert_eq!(direct_out.details_json["entry_count"], 1);
+    assert_eq!(direct_out.details_json["entries"][0]["path"], "app.log");
+}
+
+/// Broker that allows `fs_list` while implementing and explicitly denying `fs_glob` by policy.
+struct PolicyDenyingGlobBroker {
+    allowed_root: ResourceHandleId,
+    expected_lease: LeaseEpoch,
+    expected_policy: PolicyEpoch,
+    expected_capability: CapabilityEpoch,
+    fs_list_calls: AtomicU64,
+}
+
+impl PolicyDenyingGlobBroker {
+    fn new(allowed_root: &str, lease: u64) -> Self {
+        Self {
+            allowed_root: ResourceHandleId::new(allowed_root).unwrap(),
+            expected_lease: LeaseEpoch::new(lease),
+            expected_policy: PolicyEpoch::initial(),
+            expected_capability: CapabilityEpoch::initial(),
+            fs_list_calls: AtomicU64::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for PolicyDenyingGlobBroker {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused".into()))
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        self.fs_list_calls.fetch_add(1, Ordering::Relaxed);
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if req.lease_epoch != self.expected_lease
+            || req.policy_epoch != self.expected_policy
+            || req.capability_epoch != self.expected_capability
+        {
+            return Err(SdkError::StaleEpoch("stale epoch".into()));
+        }
+        Ok(HostFsListResponse {
+            entries: Vec::new(),
+            truncated: false,
+        })
+    }
+
+    async fn fs_glob(&self, _req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_glob denied by host policy".into(),
+        ))
+    }
+}
+
+/// Broker without `fs_glob` that enforces per-directory `fs_list` outcomes (`Ok`,
+/// `CapabilityDenied`, or `NotFound`) to verify nested directory authorization.
+struct PathFilteredListBroker {
+    allowed_root: ResourceHandleId,
+    expected_lease: LeaseEpoch,
+    denied_dirs: Vec<String>,
+    not_found_dirs: Vec<String>,
+}
+
+impl PathFilteredListBroker {
+    fn new(allowed_root: &str, lease: u64) -> Self {
+        Self {
+            allowed_root: ResourceHandleId::new(allowed_root).unwrap(),
+            expected_lease: LeaseEpoch::new(lease),
+            denied_dirs: Vec::new(),
+            not_found_dirs: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for PathFilteredListBroker {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused".into()))
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if req.lease_epoch != self.expected_lease {
+            return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
+        }
+        let path = req.relative_path.as_str();
+        if self.denied_dirs.iter().any(|denied| denied == path) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "fs_list denied for `{path}`"
+            )));
+        }
+        if self.not_found_dirs.iter().any(|missing| missing == path) {
+            return Err(SdkError::NotFound(format!("directory `{path}` not found")));
+        }
+        Ok(HostFsListResponse {
+            entries: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn glob_fallback_never_bypasses_broker_fs_glob_policy_denial_with_respect_gitignore_false() {
+    let dir = TempWorkspace::new("glob-policy-denial");
+    fs::write(dir.path().join("visible.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+    fs::write(dir.path().join("ignored.log"), "secret\n").unwrap();
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+
+    let fallback_tool =
+        GlobTool::new().with_confined_root(ResourceHandleId::new("workspace").unwrap(), safe_dir);
+    let denying_broker = Arc::new(PolicyDenyingGlobBroker::new("workspace", 5));
+
+    // Passing `respect_gitignore: false` MUST still hit `HostCapProxy::fs_glob` and fail closed
+    // with the broker's policy denial rather than falling back to local `SafeDir`.
+    for args in [
+        serde_json::json!({ "pattern": "**/*.rs" }),
+        serde_json::json!({ "pattern": "**/*.log", "respect_gitignore": false }),
+    ] {
+        let err = fallback_tool
+            .execute(
+                make_invocation(args.clone(), 5),
+                make_ctx(denying_broker.clone()),
+            )
+            .await
+            .expect_err("FallbackWhenUnsupported must propagate broker fs_glob policy denial");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(ref msg) if msg.contains("fs_glob denied by host policy")),
+            "expected broker policy denial for {args}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        denying_broker.fs_list_calls.load(Ordering::Relaxed),
+        0,
+        "denied fs_glob must never fall through to local fs_list walk"
+    );
+
+    // Against an active broker that implements and allows `fs_glob`, `FallbackWhenUnsupported`
+    // rejects `respect_gitignore: false` rather than bypassing the broker.
+    let active_broker = Arc::new(MockGlobBroker::new("workspace", 5));
+    let err = fallback_tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "pattern": "**/*.log", "respect_gitignore": false }),
+                5,
+            ),
+            make_ctx(active_broker),
+        )
+        .await
+        .expect_err("FallbackWhenUnsupported must not bypass an active fs_glob broker");
+    assert!(matches!(err, SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn glob_confined_local_eliminates_subdir_existence_oracle_and_verifies_siblings_depth_and_not_found()
+ {
+    let dir = TempWorkspace::new("glob-nested-auth");
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::create_dir_all(dir.path().join("a_public/deep")).unwrap();
+    fs::create_dir_all(dir.path().join("b_private")).unwrap();
+    fs::write(dir.path().join("top.rs"), "pub fn top() {}\n").unwrap();
+    fs::write(dir.path().join("sub/exists.rs"), "pub fn exists() {}\n").unwrap();
+    fs::write(dir.path().join("a_public/ok.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(
+        dir.path().join("a_public/deep/secret.rs"),
+        "pub fn secret() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b_private/hidden.rs"),
+        "pub fn hidden() {}\n",
+    )
+    .unwrap();
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+
+    let direct_tool = GlobTool::new().with_direct_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let fallback_tool =
+        GlobTool::new().with_confined_root(ResourceHandleId::new("workspace").unwrap(), safe_dir);
+
+    for tool in [&direct_tool, &fallback_tool] {
+        // 1. Subdirectory file-existence oracle blocked: BOTH existing and missing targets under
+        //    an unauthorized subdirectory fail identically with `CapabilityDenied`.
+        let mut no_subdirs = MinimalListOnlyBroker::new("workspace", 5, 1, 1);
+        no_subdirs.allow_subdirectories = false;
+        let no_subdirs = Arc::new(no_subdirs);
+        for pattern in ["sub/exists.rs", "sub/missing.rs"] {
+            let err = tool
+                .execute(
+                    make_invocation(serde_json::json!({ "pattern": pattern }), 5),
+                    make_ctx(no_subdirs.clone()),
+                )
+                .await
+                .expect_err("allow_subdirectories=false must fail closed regardless of match");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for {pattern}, got {err:?}"
+            );
+        }
+
+        // 2. Sibling directory authorization: allowing `a_public` MUST NOT skip checking
+        //    sibling `b_private`.
+        let mut deny_sibling = PathFilteredListBroker::new("workspace", 5);
+        deny_sibling.denied_dirs.push("b_private".to_owned());
+        let err = tool
+            .execute(
+                make_invocation(serde_json::json!({ "pattern": "**/*.rs" }), 5),
+                make_ctx(Arc::new(deny_sibling)),
+            )
+            .await
+            .expect_err("denied sibling directory must fail closed");
+        assert!(matches!(err, SdkError::CapabilityDenied(_)));
+
+        // 3. Depth >= 2 directory authorization: allowing shallow `a_public` MUST still verify
+        //    `a_public/deep` for both existing and missing patterns.
+        let mut deny_deep = PathFilteredListBroker::new("workspace", 5);
+        deny_deep.denied_dirs.push("a_public/deep".to_owned());
+        let deny_deep = Arc::new(deny_deep);
+        for pattern in [
+            "a_public/deep/secret.rs",
+            "a_public/deep/missing.rs",
+            "**/*.rs",
+        ] {
+            let err = tool
+                .execute(
+                    make_invocation(serde_json::json!({ "pattern": pattern }), 5),
+                    make_ctx(deny_deep.clone()),
+                )
+                .await
+                .expect_err("denied depth-2 directory must fail closed");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for {pattern}, got {err:?}"
+            );
+        }
+
+        // 4. `SdkError::NotFound` from broker `fs_list` on a subdirectory MUST fail closed
+        //    rather than being treated as `Ok(())`.
+        let mut not_found_sub = PathFilteredListBroker::new("workspace", 5);
+        not_found_sub.not_found_dirs.push("sub".to_owned());
+        let err = tool
+            .execute(
+                make_invocation(serde_json::json!({ "pattern": "sub/exists.rs" }), 5),
+                make_ctx(Arc::new(not_found_sub)),
+            )
+            .await
+            .expect_err("NotFound from broker fs_list must fail closed");
+        assert!(matches!(err, SdkError::NotFound(_)));
+    }
 }
 
 #[test]

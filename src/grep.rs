@@ -26,10 +26,9 @@ use crate::{
     DEFAULT_ROOT_HANDLE, MAX_HASHLINE_FILE_BYTES, ReadFileObserver, extract_fencing_epochs,
     glob_filter::GlobFilterSet,
     grep_scan::{
-        RawMatch, authorize_local_grep, compile_grep_regex, fetch_full_utf8_via_broker,
-        format_grep_row, is_fs_grep_unsupported, parse_grep_path_target,
-        process_broker_grep_response, read_local_utf8_bounded, run_local_confined_grep,
-        truncate_grep_line, verify_local_grep_matches_via_broker,
+        RawMatch, compile_grep_regex, fetch_full_utf8_via_broker, format_grep_row,
+        is_fs_grep_unsupported, parse_grep_path_target, process_broker_grep_response,
+        run_local_confined_grep, truncate_grep_line,
     },
     hashline::{compute_hashline_tag, format_hashline_header},
     read_selector::is_line_in_ranges,
@@ -441,14 +440,11 @@ impl Tool for GrepTool {
         let registered_local = self.confined_roots.get(&root_handle);
         let epochs = (lease_epoch, policy_epoch, capability_epoch);
         let collection = match registered_local {
-            Some(local)
-                if local.mode == ConfinedRootMode::Direct
-                    || !respect_gitignore
-                    || include_hidden =>
-            {
-                authorize_local_grep(&invocation, &ctx, &root_handle, &relative_path, epochs)
-                    .await?;
-                let mut local_collection = run_local_confined_grep(
+            Some(local) if local.mode == ConfinedRootMode::Direct => {
+                run_local_confined_grep(
+                    &invocation,
+                    &ctx,
+                    &root_handle,
                     &local.dir,
                     &relative_path,
                     &compiled_regex,
@@ -456,28 +452,23 @@ impl Tool for GrepTool {
                     line_ranges.as_deref(),
                     include_hidden,
                     respect_gitignore,
-                )?;
-                verify_local_grep_matches_via_broker(
-                    &ctx,
-                    &root_handle,
-                    &mut local_collection,
                     epochs,
                 )
-                .await?;
-                local_collection
+                .await?
             }
             maybe_local => {
-                if !respect_gitignore || include_hidden {
-                    let unsupported = match (!respect_gitignore, include_hidden) {
-                        (true, true) => "`respect_gitignore: false` and `include_hidden: true`",
-                        (true, false) => "`respect_gitignore: false`",
-                        (false, true) => "`include_hidden: true`",
-                        (false, false) => "",
-                    };
-                    return Err(SdkError::InvalidArgument(format!(
-                        "grep {unsupported} is not supported in brokered-only mode because HostFsGrepRequest enforces `.gitignore` rules and excludes hidden files during directory walks; target a specific file via `path` or register a confined root"
+                if (!respect_gitignore || include_hidden) && maybe_local.is_none() {
+                    return Err(SdkError::InvalidArgument(unsupported_broker_flags_message(
+                        respect_gitignore,
+                        include_hidden,
+                        true,
                     )));
                 }
+                let max_matches = if respect_gitignore && !include_hidden {
+                    BROKER_GREP_FETCH_CAP
+                } else {
+                    1
+                };
                 let broker_res = ctx
                     .host_caps
                     .fs_grep(HostFsGrepRequest {
@@ -487,7 +478,7 @@ impl Tool for GrepTool {
                         regex: use_regex,
                         case_insensitive,
                         path_glob: filter_set.broker_grep_path_glob(),
-                        max_matches: BROKER_GREP_FETCH_CAP,
+                        max_matches,
                         max_file_bytes: Some(MAX_GREP_FILE_BYTES as u64),
                         lease_epoch,
                         policy_epoch,
@@ -497,9 +488,17 @@ impl Tool for GrepTool {
 
                 match broker_res {
                     Ok(resp) => {
+                        if !respect_gitignore || include_hidden {
+                            return Err(SdkError::InvalidArgument(
+                                unsupported_broker_flags_message(
+                                    respect_gitignore,
+                                    include_hidden,
+                                    false,
+                                ),
+                            ));
+                        }
                         process_broker_grep_response(
                             resp,
-                            &invocation,
                             &ctx,
                             &root_handle,
                             &relative_path,
@@ -508,22 +507,16 @@ impl Tool for GrepTool {
                             line_ranges.as_deref(),
                             include_hidden,
                             respect_gitignore,
-                            maybe_local.map(|local| local.dir.as_ref()),
                             epochs,
                         )
                         .await?
                     }
                     Err(err) if is_fs_grep_unsupported(&err) => {
                         if let Some(local) = maybe_local {
-                            authorize_local_grep(
+                            run_local_confined_grep(
                                 &invocation,
                                 &ctx,
                                 &root_handle,
-                                &relative_path,
-                                epochs,
-                            )
-                            .await?;
-                            let mut local_collection = run_local_confined_grep(
                                 &local.dir,
                                 &relative_path,
                                 &compiled_regex,
@@ -531,15 +524,9 @@ impl Tool for GrepTool {
                                 line_ranges.as_deref(),
                                 include_hidden,
                                 respect_gitignore,
-                            )?;
-                            verify_local_grep_matches_via_broker(
-                                &ctx,
-                                &root_handle,
-                                &mut local_collection,
                                 epochs,
                             )
-                            .await?;
-                            local_collection
+                            .await?
                         } else {
                             return Err(err);
                         }
@@ -667,20 +654,15 @@ impl Tool for GrepTool {
                 continue;
             };
 
-            // Load at most ONE file at a time on demand within the cumulative byte budget (`CS-37`).
+            // Load at most ONE file at a time on demand strictly through `ctx.host_caps.fs_read`
+            // within the cumulative byte budget (`CS-37`) so broker `max_read_bytes` limits and
+            // fencing epochs are always enforced on the second read.
             let full_text: Option<String> = if need_file_text {
                 let remaining_budget =
                     MAX_GREP_TOTAL_FILE_TEXT_BYTES.saturating_sub(loaded_file_text_bytes);
                 let per_file_cap_bytes = MAX_GREP_FILE_BYTES.min(remaining_budget);
                 let loaded = if per_file_cap_bytes == 0 {
                     None
-                } else if collection.used_local_confined {
-                    match registered_local {
-                        Some(local) => {
-                            read_local_utf8_bounded(&local.dir, rel_str, per_file_cap_bytes)?
-                        }
-                        None => None,
-                    }
                 } else if let Ok(rel_path) = RelativeResourcePath::parse(rel_str) {
                     fetch_full_utf8_via_broker(
                         &ctx,
@@ -908,4 +890,25 @@ impl Tool for GrepTool {
             artifacts: Vec::new(),
         })
     }
+}
+
+fn unsupported_broker_flags_message(
+    respect_gitignore: bool,
+    include_hidden: bool,
+    brokered_only: bool,
+) -> String {
+    let unsupported = match (!respect_gitignore, include_hidden) {
+        (true, true) => "`respect_gitignore: false` and `include_hidden: true`",
+        (true, false) => "`respect_gitignore: false`",
+        (false, true) => "`include_hidden: true`",
+        (false, false) => "",
+    };
+    let mode_detail = if brokered_only {
+        "in brokered-only mode"
+    } else {
+        "when the active broker handles `fs_grep`"
+    };
+    format!(
+        "grep {unsupported} is not supported {mode_detail} because HostFsGrepRequest enforces `.gitignore` rules and excludes hidden files during directory walks; target a specific file via `path` or register a direct confined root"
+    )
 }

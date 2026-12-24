@@ -1,9 +1,18 @@
-//! Shared glob inclusion/exclusion pattern parsing, validation, and confined-walk scoping
-//! for `glob` and `grep`.
+//! Shared glob inclusion/exclusion pattern parsing, validation, and broker-authorized
+//! confined-walk scoping for `glob` and `grep`.
 
-use oms_contracts::RelativeResourcePath;
-use oms_platform_fs_safe::{SafeDir, glob_match};
-use oms_sdk::SdkError;
+use std::collections::BTreeSet;
+
+use oms_contracts::{
+    CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
+};
+use oms_platform_fs_safe::{
+    DEFAULT_WALK_MAX_DEPTH, EntryKind, SafeDir, WalkConfig, WalkLimitReason, WalkReport,
+    glob_match, walk_confined,
+};
+use oms_sdk::{HostFsListRequest, SdkError, ToolExecutionContext};
+
+use crate::glob::map_fs_safe_error;
 
 /// Maximum UTF-8 byte length accepted for a single glob pattern (`CS-37`).
 pub const MAX_GLOB_PATTERN_BYTES: usize = 4096;
@@ -381,26 +390,218 @@ pub(crate) fn escape_glob_literal(raw: &str) -> String {
     out
 }
 
-/// Build anchored top-level sibling exclusion rules when walking a confined `SafeDir` scoped
-/// to a non-empty `scope_dir`, preventing unnecessary traversal of unrelated sibling trees.
-pub(crate) fn top_level_sibling_exclusions(
+/// Build anchored sibling exclusion rules along every ancestor prefix of a non-empty `scope_dir`,
+/// preventing unnecessary traversal of unrelated sibling trees.
+fn ancestor_sibling_exclusions(
     safe_dir: &SafeDir,
     scope_dir: &RelativeResourcePath,
 ) -> Vec<String> {
     if scope_dir.is_root() {
         return Vec::new();
     }
-    let Some(first_segment) = scope_dir.segments().next() else {
-        return Vec::new();
+    let mut exclusions = Vec::new();
+    let mut parent_rel = String::new();
+    let mut escaped_parent = String::new();
+    for segment in scope_dir.segments() {
+        let remaining = MAX_TOP_LEVEL_SIBLING_EXCLUSIONS.saturating_sub(exclusions.len());
+        if remaining == 0 {
+            break;
+        }
+        if let Ok(entries) = safe_dir.list_dir_bounded(&parent_rel, remaining) {
+            for entry in entries {
+                if entry.name == segment {
+                    continue;
+                }
+                let escaped_name = escape_glob_literal(&entry.name);
+                if escaped_parent.is_empty() {
+                    exclusions.push(format!("/{escaped_name}"));
+                } else {
+                    exclusions.push(format!("/{escaped_parent}/{escaped_name}"));
+                }
+            }
+        }
+        let escaped_seg = escape_glob_literal(segment);
+        if parent_rel.is_empty() {
+            parent_rel.push_str(segment);
+            escaped_parent.push_str(&escaped_seg);
+        } else {
+            parent_rel.push('/');
+            parent_rel.push_str(segment);
+            escaped_parent.push('/');
+            escaped_parent.push_str(&escaped_seg);
+        }
+    }
+    exclusions
+}
+
+/// Parameters controlling a broker-authorized confined recursive directory walk.
+pub(crate) struct AuthorizedWalkParams<'params> {
+    pub(crate) root_handle: &'params ResourceHandleId,
+    pub(crate) scope_dir: &'params RelativeResourcePath,
+    pub(crate) exclude_patterns: &'params [String],
+    pub(crate) include_hidden: bool,
+    pub(crate) respect_gitignore: bool,
+    pub(crate) max_entries: usize,
+    pub(crate) epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+}
+
+/// Perform a confined recursive walk of `safe_dir` beneath `params.scope_dir` using iterative
+/// deepening so EVERY visited subdirectory at EVERY depth is authorized via
+/// [`oms_sdk::HostCapProxy::fs_list`] BEFORE `SafeDir` opens it and BEFORE any pattern or
+/// file-type filtering runs (`R13`, `B3`, `CS-34`).
+///
+/// Precondition: the caller has already authorized `params.scope_dir` itself via
+/// `ctx.host_caps.fs_list`.
+pub(crate) async fn walk_confined_authorized(
+    ctx: &ToolExecutionContext,
+    safe_dir: &SafeDir,
+    params: &AuthorizedWalkParams<'_>,
+) -> Result<WalkReport, SdkError> {
+    let mut exclude_patterns = ancestor_sibling_exclusions(safe_dir, params.scope_dir);
+    exclude_patterns.extend(params.exclude_patterns.iter().cloned());
+
+    let scope_depth = if params.scope_dir.is_root() {
+        0
+    } else {
+        params.scope_dir.segments().count()
     };
-    let Ok(entries) = safe_dir.list_dir_bounded("", MAX_TOP_LEVEL_SIBLING_EXCLUSIONS) else {
-        return Vec::new();
-    };
-    entries
-        .into_iter()
-        .filter(|entry| entry.name != first_segment)
-        .map(|entry| format!("/{}", escape_glob_literal(&entry.name)))
-        .collect()
+    let mut current_max_depth = scope_depth.saturating_add(1).min(DEFAULT_WALK_MAX_DEPTH);
+
+    let mut authorized_dirs: BTreeSet<String> = BTreeSet::new();
+    authorized_dirs.insert(params.scope_dir.as_str().to_owned());
+
+    loop {
+        if ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled("confined walk cancelled".into()));
+        }
+
+        let config = WalkConfig {
+            max_depth: current_max_depth,
+            max_entries: params.max_entries,
+            follow_symlinks: false,
+            include_hidden: params.include_hidden,
+            exclude_patterns: exclude_patterns.clone(),
+            respect_gitignore_names: params.respect_gitignore,
+        };
+        let mut report = walk_confined(safe_dir, &config).map_err(map_fs_safe_error)?;
+
+        let mut required_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut frontier_dirs: BTreeSet<String> = BTreeSet::new();
+
+        for entry in &report.entries {
+            let Some(rel_under_scope) = strip_scope_prefix(params.scope_dir, &entry.rel_path)
+            else {
+                continue;
+            };
+            collect_ancestor_dirs(
+                params.scope_dir,
+                rel_under_scope,
+                &authorized_dirs,
+                &mut required_dirs,
+            );
+            if entry.file_type == EntryKind::Directory {
+                let entry_depth = entry.rel_path.split('/').count();
+                if entry_depth >= current_max_depth {
+                    frontier_dirs.insert(entry.rel_path.clone());
+                } else if !authorized_dirs.contains(&entry.rel_path) {
+                    required_dirs.insert(entry.rel_path.clone());
+                }
+            }
+        }
+
+        // Verify any concurrently created interior/ancestor directory before accepting `report`.
+        authorize_dir_batch(
+            ctx,
+            params.root_handle,
+            &required_dirs,
+            &mut authorized_dirs,
+            params.epochs,
+        )
+        .await?;
+
+        let can_descend_further = current_max_depth < DEFAULT_WALK_MAX_DEPTH
+            && report.limit_reason == Some(WalkLimitReason::MaxDepth)
+            && !frontier_dirs.is_empty();
+
+        if !can_descend_further {
+            if report.limit_reason == Some(WalkLimitReason::MaxDepth)
+                && frontier_dirs.is_empty()
+                && scope_depth < DEFAULT_WALK_MAX_DEPTH
+            {
+                report.truncated = false;
+                report.limit_reason = None;
+            }
+            return Ok(report);
+        }
+
+        // Authorize EVERY frontier directory via `ctx.host_caps.fs_list` BEFORE opening any of
+        // them at the next depth; every error (including `NotFound` and `CapabilityDenied`) fails
+        // closed.
+        authorize_dir_batch(
+            ctx,
+            params.root_handle,
+            &frontier_dirs,
+            &mut authorized_dirs,
+            params.epochs,
+        )
+        .await?;
+
+        current_max_depth = current_max_depth.saturating_add(1);
+    }
+}
+
+fn collect_ancestor_dirs(
+    scope_dir: &RelativeResourcePath,
+    rel_under_scope: &str,
+    authorized_dirs: &BTreeSet<String>,
+    out_required: &mut BTreeSet<String>,
+) {
+    let mut cursor = rel_under_scope;
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        let full_parent = if scope_dir.is_root() {
+            parent.to_owned()
+        } else {
+            format!("{}/{parent}", scope_dir.as_str())
+        };
+        if !authorized_dirs.contains(&full_parent) {
+            out_required.insert(full_parent);
+        }
+        cursor = parent;
+    }
+}
+
+async fn authorize_dir_batch(
+    ctx: &ToolExecutionContext,
+    root_handle: &ResourceHandleId,
+    dirs: &BTreeSet<String>,
+    authorized_dirs: &mut BTreeSet<String>,
+    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+) -> Result<(), SdkError> {
+    for dir_str in dirs {
+        if authorized_dirs.contains(dir_str) {
+            continue;
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled("confined walk cancelled".into()));
+        }
+        let rel_path = RelativeResourcePath::parse(dir_str).map_err(|err| {
+            SdkError::CapabilityDenied(format!(
+                "cannot authorize confined directory `{dir_str}`: {err}"
+            ))
+        })?;
+        ctx.host_caps
+            .fs_list(HostFsListRequest {
+                root_handle: root_handle.clone(),
+                relative_path: rel_path,
+                max_entries: 1,
+                lease_epoch: epochs.0,
+                policy_epoch: epochs.1,
+                capability_epoch: epochs.2,
+            })
+            .await?;
+        authorized_dirs.insert(dir_str.clone());
+    }
+    Ok(())
 }
 
 /// Strip `scope_dir` prefix from `entry_rel_path`, returning the path relative to `scope_dir`.
