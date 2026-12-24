@@ -11,17 +11,17 @@
 //! - Pluggable [`InternalUriResolver`] dispatch (`help://`, `skill://`, `local://`, `spill://`,
 //!   `mcp://`, `proc://`, `rule://`, `memory://`) with fail-closed default when unregistered.
 
-use std::{collections::BTreeMap, string::FromUtf8Error, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, RelativeResourcePath,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
 use oms_platform_fs_safe::SafeDir;
-use oms_sdk::{HostFsReadRequest, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use crate::{
@@ -40,8 +40,9 @@ use crate::{
         scan_conflict_blocks, split_path_and_selector, split_uri_and_selector,
     },
     read_uri::{
-        InternalUriReadOptions, build_image_tool_output, execute_internal_uri_read,
-        find_suffix_match_candidates, truncate_utf8_to_max_bytes,
+        InternalUriReadOptions, build_image_tool_output, complete_displayed_lines_in_prefix,
+        decode_utf8, execute_internal_uri_read, find_suffix_match_candidates, read_file_chunks,
+        truncate_utf8_to_max_bytes,
     },
     resolve_root_handle,
     uri_resolver::{
@@ -254,21 +255,31 @@ fn read_file_descriptor(default_hashline: bool) -> ToolDescriptor {
     }
 }
 
-async fn execute_read_file(
-    invocation: ToolInvocation,
-    ctx: ToolExecutionContext,
-    cfg: ReadExecutionConfig<'_>,
-) -> Result<ToolOutput, SdkError> {
-    if ctx.cancel.is_cancelled() {
-        return Err(SdkError::Cancelled(
-            "read_file cancelled before execution".into(),
-        ));
-    }
+enum ParsedReadTarget {
+    InternalUri {
+        parsed_uri: ParsedInternalUri,
+        selector: ParsedReadSelector,
+    },
+    Filesystem {
+        root_handle: ResourceHandleId,
+        relative_path: RelativeResourcePath,
+        selector: ParsedReadSelector,
+    },
+}
 
-    let input: ReadFileInput =
-        serde_json::from_value(invocation.arguments_json.clone()).map_err(|error| {
-            SdkError::InvalidArgument(format!("invalid read_file arguments: {error}"))
-        })?;
+struct ValidatedReadRequest {
+    input: ReadFileInput,
+    max_bytes: u32,
+    offset: u64,
+    target: ParsedReadTarget,
+}
+
+fn parse_read_file_request(
+    arguments: &serde_json::Value,
+) -> Result<ValidatedReadRequest, SdkError> {
+    let input: ReadFileInput = serde_json::from_value(arguments.clone()).map_err(|error| {
+        SdkError::InvalidArgument(format!("invalid read_file arguments: {error}"))
+    })?;
 
     if matches!(input.offset_line, Some(0)) {
         return Err(SdkError::InvalidArgument(
@@ -293,11 +304,8 @@ async fn execute_read_file(
         }
     };
     let offset = input.offset.unwrap_or(0);
-    let max_len = max_bytes as usize;
 
-    // 1. Internal URI dispatch (`help://`, `skill://`, `local://`, `spill://`, `mcp://`, `proc://`,
-    //    `rule://`, `memory://`) with fail-closed default when unregistered.
-    match classify_uri_prefix(&input.path) {
+    let target = match classify_uri_prefix(&input.path) {
         UriClassification::UnsupportedScheme { scheme } => {
             return Err(SdkError::InvalidArgument(format!(
                 "unsupported URI scheme `{scheme}://` in read_file path"
@@ -312,6 +320,100 @@ async fn execute_read_file(
             validate_selector_combinations(&selector, &input, offset)?;
             let target = base_uri.get(body_offset..).unwrap_or("");
             let parsed_uri = ParsedInternalUri::new(scheme, target)?;
+            ParsedReadTarget::InternalUri {
+                parsed_uri,
+                selector,
+            }
+        }
+        UriClassification::FilesystemPath => {
+            let root_handle = resolve_root_handle(input.root_handle.clone())?;
+            let (base_path_str, sel_str) = split_path_and_selector(&input.path);
+            let selector = parse_selector(sel_str)?;
+            validate_selector_combinations(&selector, &input, offset)?;
+            let relative_path = RelativeResourcePath::parse(base_path_str)?;
+            if relative_path.is_root() {
+                return Err(SdkError::InvalidArgument(
+                    "read_file requires a non-empty relative file path".into(),
+                ));
+            }
+            ParsedReadTarget::Filesystem {
+                root_handle,
+                relative_path,
+                selector,
+            }
+        }
+    };
+
+    Ok(ValidatedReadRequest {
+        input,
+        max_bytes,
+        offset,
+        target,
+    })
+}
+
+fn read_file_invocation_capabilities(
+    arguments: &serde_json::Value,
+) -> Result<Vec<CapabilitySpec>, SdkError> {
+    let request = parse_read_file_request(arguments)?;
+    match request.target {
+        ParsedReadTarget::InternalUri { .. } => Ok(Vec::new()),
+        ParsedReadTarget::Filesystem {
+            root_handle,
+            relative_path,
+            ..
+        } => Ok(vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: Some(relative_path),
+            constraints: FsConstraints {
+                max_read_bytes: Some(u64::from(MAX_READ_BYTES_CAP)),
+                allow_list_dir: false,
+                allow_subdirectories: false,
+                allowed_extensions: Vec::new(),
+            },
+        }]),
+    }
+}
+
+fn read_file_invocation_footprint(arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+    if let Some(path) = arguments.get("path").and_then(serde_json::Value::as_str) {
+        if !matches!(classify_uri_prefix(path), UriClassification::FilesystemPath) {
+            return None;
+        }
+    }
+    let root_handle = arguments
+        .get("root_handle")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let resolved = resolve_root_handle(root_handle).ok()?;
+    Some(ConflictFootprint {
+        read_resources: vec![resolved],
+        ..ConflictFootprint::default()
+    })
+}
+
+async fn execute_read_file(
+    invocation: ToolInvocation,
+    ctx: ToolExecutionContext,
+    cfg: ReadExecutionConfig<'_>,
+) -> Result<ToolOutput, SdkError> {
+    if ctx.cancel.is_cancelled() {
+        return Err(SdkError::Cancelled(
+            "read_file cancelled before execution".into(),
+        ));
+    }
+
+    let request = parse_read_file_request(&invocation.arguments_json)?;
+    let input = request.input;
+    let max_bytes = request.max_bytes;
+    let offset = request.offset;
+    let max_len = max_bytes as usize;
+
+    let (root_handle, mut relative_path, selector) = match request.target {
+        ParsedReadTarget::InternalUri {
+            parsed_uri,
+            selector,
+        } => {
             let wants_hashline = compute_wants_hashline(&selector, &input, cfg.default_hashline);
             return execute_internal_uri_read(
                 parsed_uri,
@@ -319,6 +421,7 @@ async fn execute_read_file(
                 InternalUriReadOptions {
                     uri_resolver: cfg.uri_resolver,
                     wants_hashline,
+                    offset,
                     offset_line: input.offset_line,
                     limit_lines: input.limit_lines,
                     max_len,
@@ -328,21 +431,12 @@ async fn execute_read_file(
             )
             .await;
         }
-        UriClassification::FilesystemPath => {}
-    }
-
-    // 2. Filesystem path + inline selector parsing.
-    let root_handle = resolve_root_handle(input.root_handle.clone())?;
-    let (base_path_str, sel_str) = split_path_and_selector(&input.path);
-    let selector = parse_selector(sel_str)?;
-    validate_selector_combinations(&selector, &input, offset)?;
-
-    let mut relative_path = RelativeResourcePath::parse(base_path_str)?;
-    if relative_path.is_root() {
-        return Err(SdkError::InvalidArgument(
-            "read_file requires a non-empty relative file path".into(),
-        ));
-    }
+        ParsedReadTarget::Filesystem {
+            root_handle,
+            relative_path,
+            selector,
+        } => (root_handle, relative_path, selector),
+    };
 
     let wants_hashline = compute_wants_hashline(&selector, &input, cfg.default_hashline);
     let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
@@ -413,6 +507,7 @@ async fn execute_read_file(
                 &ctx,
                 &root_handle,
                 &relative_path,
+                &invocation.granted_capabilities,
                 cfg.confined_roots,
                 (lease_epoch, policy_epoch, capability_epoch),
             )
@@ -517,14 +612,6 @@ async fn execute_read_file(
         }
     };
 
-    ctx.progress
-        .emit(
-            format!("read {bytes_read} bytes from {}", relative_path.as_str()),
-            Some(bytes_read),
-            Some(total_size),
-        )
-        .await?;
-
     let full_utf8 = encoding == "utf-8" && offset == 0 && !truncated;
     let mut file_hash_opt: Option<String> = None;
     let mut format_label = "raw";
@@ -614,10 +701,19 @@ async fn execute_read_file(
             }
             ResolvedReadSelector::Raw => {
                 format_label = "raw";
-                if let Some(obs) = cfg.observer {
-                    obs(relative_path.as_str(), &lf_text, None);
+                let out = truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated);
+                if truncated {
+                    bytes_read = out.len() as u64;
                 }
-                truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated)
+                if let Some(obs) = cfg.observer {
+                    if truncated {
+                        let displayed = complete_displayed_lines_in_prefix(&lf_text, &out);
+                        obs(relative_path.as_str(), &lf_text, Some(&displayed));
+                    } else {
+                        obs(relative_path.as_str(), &lf_text, None);
+                    }
+                }
+                out
             }
             ResolvedReadSelector::None => {
                 if wants_hashline {
@@ -643,16 +739,33 @@ async fn execute_read_file(
                     if projected_notebook {
                         format_label = "notebook";
                     }
-                    if let Some(obs) = cfg.observer {
-                        obs(relative_path.as_str(), &lf_text, None);
+                    let out = truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated);
+                    if truncated {
+                        bytes_read = out.len() as u64;
                     }
-                    truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated)
+                    if let Some(obs) = cfg.observer {
+                        if truncated {
+                            let displayed = complete_displayed_lines_in_prefix(&lf_text, &out);
+                            obs(relative_path.as_str(), &lf_text, Some(&displayed));
+                        } else {
+                            obs(relative_path.as_str(), &lf_text, None);
+                        }
+                    }
+                    out
                 }
             }
         }
     } else {
         raw_text
     };
+
+    ctx.progress
+        .emit(
+            format!("read {bytes_read} bytes from {}", relative_path.as_str()),
+            Some(bytes_read),
+            Some(total_size),
+        )
+        .await?;
 
     let mut details_json = serde_json::json!({
         "path": relative_path.as_str(),
@@ -725,6 +838,11 @@ fn validate_selector_combinations(
                 .into(),
         ));
     }
+    if (input.offset_line.is_some() || input.limit_lines.is_some()) && offset > 0 {
+        return Err(SdkError::InvalidArgument(
+            "read_file cannot combine byte offset > 0 with offset_line/limit_lines".into(),
+        ));
+    }
     if selector.is_raw() && input.hashline == Some(true) {
         return Err(SdkError::InvalidArgument(
             "read_file cannot combine `:raw` selector with `hashline: true`".into(),
@@ -771,106 +889,21 @@ fn compute_wants_hashline(
         )
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal broker chunking helper")]
-async fn read_file_chunks(
-    ctx: &ToolExecutionContext,
-    root_handle: &ResourceHandleId,
-    relative_path: &RelativeResourcePath,
-    offset: u64,
-    max_bytes: u32,
-    read_whole: bool,
-    must_have_whole: bool,
-    is_image_candidate: bool,
-    whole_cap: usize,
-    epochs: (
-        oms_contracts::LeaseEpoch,
-        oms_contracts::PolicyEpoch,
-        oms_contracts::CapabilityEpoch,
-    ),
-) -> Result<(Vec<u8>, bool, u64), SdkError> {
-    let max_len = max_bytes as usize;
-    let mut raw_bytes = Vec::new();
-    let truncated;
-    let total_size;
-
-    loop {
-        let chunk_cap = if read_whole {
-            let remaining = whole_cap.saturating_sub(raw_bytes.len());
-            u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
-                .unwrap_or(MAX_READ_BYTES_CAP)
-        } else {
-            max_bytes
-        };
-        let resp = ctx
-            .host_caps
-            .fs_read(HostFsReadRequest {
-                root_handle: root_handle.clone(),
-                relative_path: relative_path.clone(),
-                offset: offset.saturating_add(raw_bytes.len() as u64),
-                max_bytes: chunk_cap,
-                lease_epoch: epochs.0,
-                policy_epoch: epochs.1,
-                capability_epoch: epochs.2,
-            })
-            .await?;
-        let is_empty_chunk = resp.content.is_empty();
-        raw_bytes.extend_from_slice(&resp.content);
-
-        if !read_whole {
-            truncated = !resp.eof;
-            total_size = resp.total_size;
-            break;
-        }
-        let exceeds_limit = usize::try_from(resp.total_size)
-            .map_or(true, |total| total > whole_cap)
-            || raw_bytes.len() > whole_cap;
-        if exceeds_limit {
-            if is_image_candidate {
-                return Err(SdkError::InvalidArgument(format!(
-                    "image file `{}` ({} bytes) exceeds maximum image read size ({whole_cap} bytes)",
-                    relative_path.as_str(),
-                    resp.total_size
-                )));
-            }
-            if must_have_whole {
-                return Err(SdkError::InvalidArgument(format!(
-                    "file `{}` ({} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
-                    relative_path.as_str(),
-                    resp.total_size
-                )));
-            }
-            raw_bytes.truncate(max_len);
-        }
-        if exceeds_limit || resp.eof || is_empty_chunk {
-            truncated = (raw_bytes.len() as u64) < resp.total_size;
-            total_size = resp.total_size;
-            break;
-        }
-    }
-
-    Ok((raw_bytes, truncated, total_size))
-}
-
-/// The text of `bytes`, or the bytes if they are not UTF-8.
-///
-/// If more of the file follows, the last character can be incomplete. It is left out, so that the
-/// next read can start with it.
-fn decode_utf8(bytes: Vec<u8>, more_follows: bool) -> Result<String, Vec<u8>> {
-    String::from_utf8(bytes).or_else(|error| {
-        let complete = error.utf8_error().valid_up_to();
-        let is_cut = error.utf8_error().error_len().is_none();
-        let mut bytes = error.into_bytes();
-        if more_follows && is_cut && complete > 0 {
-            bytes.truncate(complete);
-        }
-        String::from_utf8(bytes).map_err(FromUtf8Error::into_bytes)
-    })
-}
-
 #[async_trait]
 impl Tool for ReadFileTool {
     fn descriptor(&self) -> ToolDescriptor {
         read_file_descriptor(false)
+    }
+
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        read_file_invocation_capabilities(arguments)
+    }
+
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        read_file_invocation_footprint(arguments)
     }
 
     async fn execute(
@@ -899,6 +932,17 @@ impl Tool for ReadFileTool {
 impl Tool for ObservableReadFileTool {
     fn descriptor(&self) -> ToolDescriptor {
         read_file_descriptor(self.default_hashline)
+    }
+
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        read_file_invocation_capabilities(arguments)
+    }
+
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        read_file_invocation_footprint(arguments)
     }
 
     async fn execute(

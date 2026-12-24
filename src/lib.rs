@@ -39,7 +39,8 @@ pub use glob_filter::{GlobFilterSet, MAX_GLOB_PATTERN_BYTES, MAX_GLOB_PATTERNS_C
 pub use grep::{
     DEFAULT_GREP_LIMIT, DEFAULT_MULTI_FILE_MATCH_CAP, DEFAULT_SINGLE_FILE_MATCH_CAP,
     GrepProvenanceRecord, GrepProvenanceRecorder, GrepTool, MAX_GREP_CONTEXT_LINES,
-    MAX_GREP_FILE_BYTES, MAX_GREP_LIMIT_CAP, MAX_PER_FILE_MATCH_CAP,
+    MAX_GREP_FILE_BYTES, MAX_GREP_LIMIT_CAP, MAX_GREP_LINE_BYTES, MAX_GREP_OUTPUT_BYTES,
+    MAX_GREP_TOTAL_FILE_TEXT_BYTES, MAX_PER_FILE_MATCH_CAP,
 };
 pub use hashline::{
     StripHashlineResult, compute_hashline_tag, compute_line_hash_tag, find_read_truncation_marker,

@@ -10,15 +10,22 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ArtifactDigest, AuthorizationBinding, BlobRef, BranchId, CapabilityEpoch, ContentBlock,
-    ContentDigest, LeaseEpoch, LogicalCallId, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
-    SessionId, ToolInvocation, TurnId,
+    ArtifactDigest, AuthorizationBinding, BlobRef, BranchId, CapabilityEpoch, CapabilitySpec,
+    ConflictFootprint, ContentBlock, ContentDigest, FsConstraints, LeaseEpoch, LogicalCallId,
+    PolicyEpoch, RelativeResourcePath, ResourceHandleId, SessionId, ToolInvocation, TurnId,
 };
+use oms_platform_fs_safe::SafeDir;
 use oms_provider_support::media::{
     AllowedImageMime, InMemoryImagePayloadResolver, resolve_and_encode_image_ref,
 };
@@ -28,8 +35,9 @@ use oms_sdk::{
     HostFsReadRequest, HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_files::{
-    InternalUriRegistry, InternalUriResolver, InternalUriScheme, ObservableReadFileTool,
-    ParsedInternalUri, ReadFileTool, ResolvedInternalResource,
+    GlobTool, GrepTool, InternalUriRegistry, InternalUriResolver, InternalUriScheme, ListDirTool,
+    ObservableReadFileTool, ParsedInternalUri, ReadFileTool, ResolvedInternalResource,
+    WriteFileTool,
 };
 
 struct EnhancedMockProxy {
@@ -721,4 +729,563 @@ async fn read_file_dispatches_all_internal_uri_schemes_and_fails_closed_when_unr
         .await
         .expect_err("unregistered scheme in partial registry must fail closed");
     assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+}
+
+struct TempReadDir {
+    path: PathBuf,
+}
+
+impl TempReadDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "oms-tool-files-read-{label}-{}-{nanos}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempReadDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+/// Minimal broker inheriting default `fs_glob` ("`fs_glob` is not supported") with configurable
+/// `fs_list` / `fs_read` policy restrictions to test Issue 1(c) suffix-fallback authorization.
+struct SuffixAuthBroker {
+    safe_dir: Arc<SafeDir>,
+    expected_lease: LeaseEpoch,
+    allow_list_dir: bool,
+    allowed_extension: Option<String>,
+    stale_on_list: bool,
+}
+
+#[async_trait]
+impl HostCapProxy for SuffixAuthBroker {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        if req.lease_epoch != self.expected_lease {
+            return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
+        }
+        if let Some(ref ext) = self.allowed_extension {
+            if !req.relative_path.as_str().ends_with(ext) {
+                return Err(SdkError::CapabilityDenied("disallowed extension".into()));
+            }
+        }
+        let bounded = self
+            .safe_dir
+            .read_file_bounded(req.relative_path.as_str(), req.max_bytes as usize)
+            .map_err(|err| match err {
+                oms_platform_fs_safe::FsSafeError::NotFound { .. } => {
+                    SdkError::NotFound(err.to_string())
+                }
+                other => SdkError::CapabilityDenied(other.to_string()),
+            })?;
+        Ok(HostFsReadResponse {
+            content: bounded.bytes,
+            eof: !bounded.truncated,
+            total_size: bounded.total_size_bytes,
+        })
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        if self.stale_on_list || req.lease_epoch != self.expected_lease {
+            return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
+        }
+        if !self.allow_list_dir {
+            return Err(SdkError::CapabilityDenied("allow_list_dir is false".into()));
+        }
+        Ok(HostFsListResponse {
+            entries: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn read_file_suffix_fallback_enforces_fs_list_and_read_authorization() {
+    let dir = TempReadDir::new("suffix-auth");
+    fs::create_dir_all(dir.path().join("private/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("public")).unwrap();
+    fs::write(dir.path().join("private/sub/secret.txt"), "TOP_SECRET\n").unwrap();
+    fs::write(dir.path().join("public/guide.md"), "# Guide\n").unwrap();
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+
+    let tool = ObservableReadFileTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+
+    // 1. When broker denies `fs_list` (`allow_list_dir == false`), suffix fallback MUST NOT walk
+    //    `SafeDir` or leak `private/sub/secret.txt`.
+    let no_list_broker = Arc::new(SuffixAuthBroker {
+        safe_dir: Arc::clone(&safe_dir),
+        expected_lease: LeaseEpoch::new(5),
+        allow_list_dir: false,
+        allowed_extension: None,
+        stale_on_list: false,
+    });
+    let err = tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": "secret.txt" }), 5),
+            make_ctx(no_list_broker),
+        )
+        .await
+        .expect_err("disallowed fs_list must not resolve suffix match");
+    match err {
+        SdkError::NotFound(msg) => assert!(
+            !msg.contains("private/sub/secret.txt"),
+            "filename leaked despite allow_list_dir=false: {msg}"
+        ),
+        other => panic!("expected NotFound without leakage, got {other:?}"),
+    }
+
+    // 2. When broker allows `fs_list` but restricts extensions to `.md`, suffix fallback MUST NOT
+    //    suggest or open `private/sub/secret.txt`, while still resolving `public/guide.md`.
+    let ext_broker = Arc::new(SuffixAuthBroker {
+        safe_dir: Arc::clone(&safe_dir),
+        expected_lease: LeaseEpoch::new(5),
+        allow_list_dir: true,
+        allowed_extension: Some(".md".to_owned()),
+        stale_on_list: false,
+    });
+    let resolved_md = tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": "guide.md" }), 5),
+            make_ctx(ext_broker.clone()),
+        )
+        .await
+        .expect("allowed .md suffix match must resolve");
+    assert_eq!(resolved_md.details_json["resolved_path"], "public/guide.md");
+
+    // Even if a missing file is checked with restricted `granted_capabilities` (`subpath: "public"`),
+    // `private/sub/secret.txt` is never leaked.
+    let mut scoped_inv = make_invocation(serde_json::json!({ "path": "secret.txt" }), 5);
+    scoped_inv.granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: Some(RelativeResourcePath::parse("public").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    let open_broker = Arc::new(SuffixAuthBroker {
+        safe_dir: Arc::clone(&safe_dir),
+        expected_lease: LeaseEpoch::new(5),
+        allow_list_dir: true,
+        allowed_extension: None,
+        stale_on_list: false,
+    });
+    let scoped_err = tool
+        .execute(scoped_inv, make_ctx(open_broker))
+        .await
+        .expect_err("subpath-restricted grant must block root suffix walk");
+    match scoped_err {
+        SdkError::NotFound(msg) => assert!(
+            !msg.contains("private/sub/secret.txt"),
+            "filename leaked outside subpath grant: {msg}"
+        ),
+        other => panic!("expected NotFound without leakage, got {other:?}"),
+    }
+
+    // 3. Stale epoch returned by `fs_list` during suffix fallback propagates `StaleEpoch`.
+    let stale_broker = Arc::new(SuffixAuthBroker {
+        safe_dir,
+        expected_lease: LeaseEpoch::new(5),
+        allow_list_dir: true,
+        allowed_extension: None,
+        stale_on_list: true,
+    });
+    let stale_err = tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": "guide.md" }), 5),
+            make_ctx(stale_broker),
+        )
+        .await
+        .expect_err("stale epoch during suffix fallback must fail closed");
+    assert!(matches!(stale_err, SdkError::StaleEpoch(_)));
+}
+
+fn footprints_overlap(left: &ConflictFootprint, right: &ConflictFootprint) -> bool {
+    let conflict = |writer: &ConflictFootprint, other: &ConflictFootprint| {
+        writer
+            .write_resources
+            .iter()
+            .any(|res| other.read_resources.contains(res) || other.write_resources.contains(res))
+    };
+    conflict(left, right)
+        || conflict(right, left)
+        || left
+            .exclusive_lock_keys
+            .iter()
+            .any(|key| right.exclusive_lock_keys.contains(key))
+}
+
+#[test]
+fn read_file_and_list_dir_invocation_footprint_and_capabilities_match_write_file() {
+    let read_args = serde_json::json!({ "path": "src/a.rs:10-20" });
+    let write_args = serde_json::json!({ "path": "src/a.rs", "content": "fn a() {}\n" });
+    let list_args = serde_json::json!({ "root_handle": "workspace", "path": "src" });
+
+    let read_fp = ReadFileTool.invocation_footprint(&read_args).unwrap();
+    let obs_read_fp = ObservableReadFileTool::new()
+        .invocation_footprint(&read_args)
+        .unwrap();
+    let write_fp = WriteFileTool::new()
+        .invocation_footprint(&write_args)
+        .unwrap();
+    let list_fp = ListDirTool.invocation_footprint(&list_args).unwrap();
+    let glob_fp = GlobTool::new()
+        .invocation_footprint(&serde_json::json!({}))
+        .unwrap();
+    let grep_fp = GrepTool::new()
+        .invocation_footprint(&serde_json::json!({ "pattern": "a" }))
+        .unwrap();
+
+    // Every tool targeting omitted/workspace root uses `"workspace"`, so read/list/glob/grep all
+    // serialize against write_file on the same workspace handle.
+    for (label, fp) in [
+        ("read_file", &read_fp),
+        ("observable_read_file", &obs_read_fp),
+        ("list_dir", &list_fp),
+        ("glob", &glob_fp),
+        ("grep", &grep_fp),
+    ] {
+        assert_eq!(fp.read_resources[0].as_str(), "workspace", "{label}");
+        assert!(
+            footprints_overlap(fp, &write_fp),
+            "{label} footprint must conflict with write_file on workspace"
+        );
+    }
+
+    // `read_file` capabilities resolve omitted `root_handle` to `"workspace"` and strip inline
+    // selectors from `subpath`.
+    for caps in [
+        ReadFileTool.invocation_capabilities(&read_args).unwrap(),
+        ObservableReadFileTool::new()
+            .invocation_capabilities(&read_args)
+            .unwrap(),
+    ] {
+        assert_eq!(caps.len(), 1);
+        match &caps[0] {
+            CapabilitySpec::FsRead {
+                root_handle,
+                subpath,
+                constraints,
+            } => {
+                assert_eq!(root_handle.as_str(), "workspace");
+                assert_eq!(
+                    subpath.as_ref().map(RelativeResourcePath::as_str),
+                    Some("src/a.rs")
+                );
+                assert!(!constraints.allow_list_dir);
+            }
+            other => panic!("expected FsRead, got {other:?}"),
+        }
+    }
+
+    // Custom root handle propagates to both footprint and capabilities.
+    let custom_args = serde_json::json!({ "root_handle": "extra-1", "path": "docs/readme.md" });
+    let custom_fp = ReadFileTool.invocation_footprint(&custom_args).unwrap();
+    assert_eq!(custom_fp.read_resources[0].as_str(), "extra-1");
+    assert!(!footprints_overlap(&custom_fp, &write_fp));
+    let custom_caps = ReadFileTool.invocation_capabilities(&custom_args).unwrap();
+    assert!(matches!(
+        &custom_caps[0],
+        CapabilitySpec::FsRead { root_handle, .. } if root_handle.as_str() == "extra-1"
+    ));
+
+    // Internal URIs request NO filesystem capabilities and NO workspace conflict footprint.
+    let uri_args = serde_json::json!({ "path": "help://topic/intro:1-5" });
+    assert!(ReadFileTool.invocation_footprint(&uri_args).is_none());
+    assert!(
+        ObservableReadFileTool::new()
+            .invocation_footprint(&uri_args)
+            .is_none()
+    );
+    assert_eq!(
+        ReadFileTool.invocation_capabilities(&uri_args).unwrap(),
+        Vec::<CapabilitySpec>::new()
+    );
+    assert_eq!(
+        ObservableReadFileTool::new()
+            .invocation_capabilities(&uri_args)
+            .unwrap(),
+        Vec::<CapabilitySpec>::new()
+    );
+
+    // `list_dir` capabilities reflect caller root_handle and subpath.
+    let list_caps = ListDirTool.invocation_capabilities(&list_args).unwrap();
+    assert_eq!(list_caps.len(), 1);
+    assert!(matches!(
+        &list_caps[0],
+        CapabilitySpec::FsRead {
+            root_handle,
+            subpath: Some(sub),
+            constraints,
+        } if root_handle.as_str() == "workspace"
+            && sub.as_str() == "src"
+            && constraints.allow_list_dir
+    ));
+}
+
+#[tokio::test]
+async fn read_file_whole_file_truncation_updates_bytes_read_and_observer_lines() {
+    let mut proxy = EnhancedMockProxy::new(&["workspace"], 5);
+    let plain_text = "line1\nline2\nline3\nline4\n";
+    let notebook_json = serde_json::json!({
+        "cells": [
+            { "cell_type": "code", "metadata": {}, "outputs": [], "source": ["a = 1\n", "b = 2\n", "c = 3\n"] }
+        ],
+        "metadata": {},
+        "nbformat": 4,
+        "nbformat_minor": 5
+    })
+    .to_string();
+    proxy.insert_text("src/demo.rs", plain_text);
+    proxy.insert_text("notes/fake.png", plain_text);
+    proxy.insert_text("notebooks/demo.ipynb", &notebook_json);
+    let proxy = Arc::new(proxy);
+
+    let observed = Arc::new(Mutex::new(Vec::<Option<Vec<u32>>>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let tool = ObservableReadFileTool::new().with_observer(Arc::new(move |_, _, lines| {
+        obs_clone.lock().unwrap().push(lines.map(<[u32]>::to_vec));
+    }));
+
+    // 1. `:raw` selector truncated to 8 bytes ("line1\nli"): only line 1 is completely displayed.
+    let raw_trunc = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "path": "src/demo.rs:raw", "max_bytes": 8 }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect(":raw truncated read must succeed");
+    assert_eq!(text_of(&raw_trunc), "line1\nli");
+    assert_eq!(raw_trunc.details_json["truncated"], true);
+    assert_eq!(raw_trunc.details_json["bytes_read"], 8);
+    assert_eq!(
+        raw_trunc.details_json["total_size_bytes"],
+        plain_text.len() as u64
+    );
+
+    // 2. Text file with image extension (`fake.png`) truncated to 12 bytes ("line1\nline2\n").
+    let fake_img_trunc = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "path": "notes/fake.png", "max_bytes": 12 }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("text file with .png extension truncated read must succeed");
+    assert_eq!(text_of(&fake_img_trunc), "line1\nline2\n");
+    assert_eq!(fake_img_trunc.details_json["truncated"], true);
+    assert_eq!(fake_img_trunc.details_json["bytes_read"], 12);
+
+    // 3. `.ipynb` projected notebook truncated to 23 bytes ("# %% [code] cell:0\na = ").
+    let nb_trunc = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "path": "notebooks/demo.ipynb", "max_bytes": 23 }),
+                5,
+            ),
+            make_ctx(proxy),
+        )
+        .await
+        .expect("truncated notebook read must succeed");
+    assert_eq!(nb_trunc.details_json["truncated"], true);
+    assert_eq!(
+        nb_trunc.details_json["bytes_read"],
+        text_of(&nb_trunc).len() as u64
+    );
+    assert!(nb_trunc.details_json["bytes_read"].as_u64().unwrap() <= 23);
+
+    // None of the truncated reads may notify the observer with `None` ("all lines displayed").
+    let seen = observed.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], Some(vec![1]));
+    assert_eq!(seen[1], Some(vec![1, 2]));
+    assert_eq!(seen[2], Some(vec![1]));
+}
+
+struct StaticInternalHandler {
+    text: String,
+    blocks: bool,
+}
+
+#[async_trait]
+impl InternalUriResolver for StaticInternalHandler {
+    async fn resolve(
+        &self,
+        uri: &ParsedInternalUri,
+        _invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext,
+    ) -> Result<ResolvedInternalResource, SdkError> {
+        if self.blocks {
+            Ok(ResolvedInternalResource::blocks(
+                uri.canonical_uri.clone(),
+                "text/plain",
+                vec![ContentBlock::Text {
+                    text: self.text.clone(),
+                }],
+            ))
+        } else {
+            Ok(ResolvedInternalResource::text(
+                uri.canonical_uri.clone(),
+                self.text.clone(),
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_file_internal_uri_applies_byte_offset_and_rejects_invalid_combinations() {
+    let proxy = Arc::new(EnhancedMockProxy::new(&["workspace"], 5));
+    let registry = InternalUriRegistry::new()
+        .register(
+            InternalUriScheme::Help,
+            Arc::new(StaticInternalHandler {
+                text: "0123456789abcdef\nsecond line\n".to_owned(),
+                blocks: false,
+            }),
+        )
+        .register(
+            InternalUriScheme::Spill,
+            Arc::new(StaticInternalHandler {
+                text: "aäb".to_owned(),
+                blocks: false,
+            }),
+        )
+        .register(
+            InternalUriScheme::Mcp,
+            Arc::new(StaticInternalHandler {
+                text: "block-payload".to_owned(),
+                blocks: true,
+            }),
+        );
+
+    let tool = ObservableReadFileTool::new()
+        .with_default_hashline(true)
+        .with_uri_resolver(Arc::new(registry));
+
+    // 1. Plain internal URI with byte `offset > 0` slices raw bytes even when `default_hashline` is true.
+    let sliced = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "path": "help://manual",
+                    "offset": 10,
+                    "max_bytes": 6
+                }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("internal URI byte offset read must succeed");
+    assert_eq!(text_of(&sliced), "abcdef");
+    assert_eq!(sliced.details_json["offset"], 10);
+    assert_eq!(sliced.details_json["bytes_read"], 6);
+    assert_eq!(sliced.details_json["truncated"], true);
+    assert_eq!(sliced.details_json["format"], "raw");
+
+    // 2. `:raw` selector with byte `offset > 0` slices accurately to EOF.
+    let raw_tail = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "path": "help://manual:raw",
+                    "offset": 17,
+                    "max_bytes": 64
+                }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("internal URI :raw offset read must succeed");
+    assert_eq!(text_of(&raw_tail), "second line\n");
+    assert_eq!(raw_tail.details_json["offset"], 17);
+    assert_eq!(raw_tail.details_json["bytes_read"], 12);
+    assert_eq!(raw_tail.details_json["truncated"], false);
+
+    // 3. Multi-byte UTF-8 boundary handling: valid char-boundary pagination succeeds, mid-char fails closed.
+    let utf8_mid = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "path": "spill://utf8", "offset": 1, "max_bytes": 2 }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("char-boundary offset must succeed");
+    assert_eq!(text_of(&utf8_mid), "ä");
+    assert_eq!(utf8_mid.details_json["bytes_read"], 2);
+    assert_eq!(utf8_mid.details_json["truncated"], true);
+
+    let bad_boundary = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "path": "spill://utf8", "offset": 2, "max_bytes": 2 }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect_err("mid-UTF-8-char offset must fail closed");
+    assert!(matches!(bad_boundary, SdkError::InvalidArgument(_)));
+
+    // 4. Offset past EOF returns empty string with `truncated: false`.
+    let past_eof = tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "path": "help://manual", "offset": 999 }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("offset past EOF must succeed cleanly");
+    assert_eq!(text_of(&past_eof), "");
+    assert_eq!(past_eof.details_json["bytes_read"], 0);
+    assert_eq!(past_eof.details_json["truncated"], false);
+
+    // 5. Invalid offset combinations and non-text blocks with offset > 0 fail closed.
+    for invalid_args in [
+        serde_json::json!({ "path": "help://manual", "offset": 5, "hashline": true }),
+        serde_json::json!({ "path": "help://manual", "offset": 5, "offset_line": 1 }),
+        serde_json::json!({ "path": "help://manual:1-2", "offset": 5 }),
+        serde_json::json!({ "path": "mcp://resource", "offset": 5 }),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(invalid_args.clone(), 5),
+                make_ctx(proxy.clone()),
+            )
+            .await
+            .expect_err("invalid internal URI offset combination must fail closed");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for {invalid_args}, got {err:?}"
+        );
+    }
 }

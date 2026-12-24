@@ -24,13 +24,14 @@ use serde::Deserialize;
 
 use crate::{
     DEFAULT_ROOT_HANDLE, MAX_HASHLINE_FILE_BYTES, ReadFileObserver, extract_fencing_epochs,
-    glob_filter::{GlobFilterSet, strip_scope_prefix},
+    glob_filter::GlobFilterSet,
     grep_scan::{
-        RawMatch, SearchCollection, compile_grep_regex, fetch_full_utf8_via_broker,
-        has_hidden_component, is_fs_grep_unsupported, parse_grep_path_target,
-        probe_broker_gitignore_hint, probe_local_gitignore_hint, run_local_confined_grep,
+        RawMatch, authorize_local_grep, compile_grep_regex, fetch_full_utf8_via_broker,
+        format_grep_row, is_fs_grep_unsupported, parse_grep_path_target,
+        process_broker_grep_response, read_local_utf8_bounded, run_local_confined_grep,
+        truncate_grep_line, verify_local_grep_matches_via_broker,
     },
-    hashline::{compute_hashline_tag, format_hashline_header, format_hashline_line},
+    hashline::{compute_hashline_tag, format_hashline_header},
     read_selector::is_line_in_ranges,
     resolve_root_handle, workspace_read,
 };
@@ -56,8 +57,22 @@ pub const MAX_GREP_CONTEXT_LINES: u32 = 20;
 /// Maximum file size scanned by `grep` per regular file (4 MiB, `CS-37`).
 pub const MAX_GREP_FILE_BYTES: usize = MAX_HASHLINE_FILE_BYTES;
 
+/// Maximum UTF-8 bytes stored or rendered for any single grep match or context line (`CS-37`).
+pub const MAX_GREP_LINE_BYTES: usize = 2_048;
+
+/// Maximum UTF-8 bytes emitted in grep `content_blocks` text (and mirrored cap for `details_json`
+/// match rows) per invocation (`CS-37`).
+pub const MAX_GREP_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Maximum cumulative file bytes loaded on demand across a single `grep` invocation for context
+/// lines or read-provenance recording (`CS-37`).
+pub const MAX_GREP_TOTAL_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Internal broker match fetch ceiling before per-file capping and pagination (`CS-37`).
 const BROKER_GREP_FETCH_CAP: u32 = 2000;
+
+/// Fixed JSON serialization overhead estimate per match object in `details_json["matches"]`.
+const MATCH_JSON_OVERHEAD_BYTES: usize = 80;
 
 /// Provenance record emitted by [`GrepTool`] for each file rendered in a search response so
 /// subsequent edit tools know which lines and content snapshot were already seen.
@@ -186,6 +201,9 @@ impl GrepTool {
 
     /// Register a confined [`SafeDir`] for `root_handle` to search directly via `walk_confined`
     /// for in-process hosts.
+    ///
+    /// Execution still revalidates fencing epochs, `root_handle`, and broker read/list grants via
+    /// [`oms_sdk::HostCapProxy`] before touching `dir`.
     pub fn with_direct_confined_root(
         mut self,
         root_handle: ResourceHandleId,
@@ -421,17 +439,45 @@ impl Tool for GrepTool {
         }
 
         let registered_local = self.confined_roots.get(&root_handle);
-        let mut collection = match registered_local {
-            Some(local) if local.mode == ConfinedRootMode::Direct => run_local_confined_grep(
-                &local.dir,
-                &relative_path,
-                &compiled_regex,
-                &filter_set,
-                line_ranges.as_deref(),
-                include_hidden,
-                respect_gitignore,
-            )?,
+        let epochs = (lease_epoch, policy_epoch, capability_epoch);
+        let collection = match registered_local {
+            Some(local)
+                if local.mode == ConfinedRootMode::Direct
+                    || !respect_gitignore
+                    || include_hidden =>
+            {
+                authorize_local_grep(&invocation, &ctx, &root_handle, &relative_path, epochs)
+                    .await?;
+                let mut local_collection = run_local_confined_grep(
+                    &local.dir,
+                    &relative_path,
+                    &compiled_regex,
+                    &filter_set,
+                    line_ranges.as_deref(),
+                    include_hidden,
+                    respect_gitignore,
+                )?;
+                verify_local_grep_matches_via_broker(
+                    &ctx,
+                    &root_handle,
+                    &mut local_collection,
+                    epochs,
+                )
+                .await?;
+                local_collection
+            }
             maybe_local => {
+                if !respect_gitignore || include_hidden {
+                    let unsupported = match (!respect_gitignore, include_hidden) {
+                        (true, true) => "`respect_gitignore: false` and `include_hidden: true`",
+                        (true, false) => "`respect_gitignore: false`",
+                        (false, true) => "`include_hidden: true`",
+                        (false, false) => "",
+                    };
+                    return Err(SdkError::InvalidArgument(format!(
+                        "grep {unsupported} is not supported in brokered-only mode because HostFsGrepRequest enforces `.gitignore` rules and excludes hidden files during directory walks; target a specific file via `path` or register a confined root"
+                    )));
+                }
                 let broker_res = ctx
                     .host_caps
                     .fs_grep(HostFsGrepRequest {
@@ -440,7 +486,7 @@ impl Tool for GrepTool {
                         pattern: input.pattern.clone(),
                         regex: use_regex,
                         case_insensitive,
-                        path_glob: filter_set.single_include().map(str::to_owned),
+                        path_glob: filter_set.broker_grep_path_glob(),
                         max_matches: BROKER_GREP_FETCH_CAP,
                         max_file_bytes: Some(MAX_GREP_FILE_BYTES as u64),
                         lease_epoch,
@@ -451,75 +497,33 @@ impl Tool for GrepTool {
 
                 match broker_res {
                     Ok(resp) => {
-                        let mut matches = Vec::new();
-                        for hit in resp.matches {
-                            let rel_str = hit.relative_path.as_str();
-                            let rel_for_glob =
-                                strip_scope_prefix(&relative_path, rel_str).unwrap_or(rel_str);
-                            if !include_hidden && has_hidden_component(rel_for_glob) {
-                                continue;
-                            }
-                            if !filter_set.matches(rel_for_glob) {
-                                continue;
-                            }
-                            let line_no = u32::try_from(hit.line_number).unwrap_or(u32::MAX);
-                            if let Some(ref ranges) = line_ranges {
-                                if !is_line_in_ranges(line_no, ranges) {
-                                    continue;
-                                }
-                            }
-                            let Some(found) = compiled_regex.find(&hit.line_text) else {
-                                continue;
-                            };
-                            let column = hit.column.or_else(|| u32::try_from(found.start()).ok());
-                            matches.push(RawMatch {
-                                relative_path: rel_str.to_owned(),
-                                line_number: line_no,
-                                column,
-                                line_text: hit.line_text,
-                            });
-                        }
-
-                        let gitignore_hint = if matches.is_empty() && respect_gitignore {
-                            if let Some(local) = maybe_local {
-                                probe_local_gitignore_hint(
-                                    &local.dir,
-                                    &relative_path,
-                                    &compiled_regex,
-                                    &filter_set,
-                                    line_ranges.as_deref(),
-                                    include_hidden,
-                                )
-                            } else {
-                                probe_broker_gitignore_hint(
-                                    &ctx,
-                                    &root_handle,
-                                    &relative_path,
-                                    (lease_epoch, policy_epoch, capability_epoch),
-                                )
-                                .await?
-                            }
-                        } else {
-                            None
-                        };
-
-                        let is_single_file = !relative_path.is_root()
-                            && matches
-                                .iter()
-                                .all(|item| item.relative_path == relative_path.as_str());
-
-                        SearchCollection {
-                            matches,
-                            file_texts: BTreeMap::new(),
-                            files_scanned: resp.files_scanned,
-                            backend_truncated: resp.truncated,
-                            gitignore_hint,
-                            is_single_file_target: is_single_file,
-                        }
+                        process_broker_grep_response(
+                            resp,
+                            &invocation,
+                            &ctx,
+                            &root_handle,
+                            &relative_path,
+                            &compiled_regex,
+                            &filter_set,
+                            line_ranges.as_deref(),
+                            include_hidden,
+                            respect_gitignore,
+                            maybe_local.map(|local| local.dir.as_ref()),
+                            epochs,
+                        )
+                        .await?
                     }
                     Err(err) if is_fs_grep_unsupported(&err) => {
                         if let Some(local) = maybe_local {
-                            run_local_confined_grep(
+                            authorize_local_grep(
+                                &invocation,
+                                &ctx,
+                                &root_handle,
+                                &relative_path,
+                                epochs,
+                            )
+                            .await?;
+                            let mut local_collection = run_local_confined_grep(
                                 &local.dir,
                                 &relative_path,
                                 &compiled_regex,
@@ -527,7 +531,15 @@ impl Tool for GrepTool {
                                 line_ranges.as_deref(),
                                 include_hidden,
                                 respect_gitignore,
-                            )?
+                            )?;
+                            verify_local_grep_matches_via_broker(
+                                &ctx,
+                                &root_handle,
+                                &mut local_collection,
+                                epochs,
+                            )
+                            .await?;
+                            local_collection
                         } else {
                             return Err(err);
                         }
@@ -573,8 +585,6 @@ impl Tool for GrepTool {
         } else {
             Vec::new()
         };
-        let has_more = page_end < total_capped_matches || collection.backend_truncated;
-        let next_offset = (page_end < total_capped_matches).then_some(page_end);
 
         // Group page matches by file while preserving first-appearance file order.
         let mut file_order: Vec<String> = Vec::new();
@@ -589,43 +599,10 @@ impl Tool for GrepTool {
                 .push(hit);
         }
 
-        // Load full file text via broker `fs_read` when needed for context lines, file-level tags,
-        // or read-provenance recording and not already populated by local confined grep.
-        let need_file_text =
-            context_lines > 0 || self.provenance_recorder.is_some() || self.read_observer.is_some();
-        if need_file_text {
-            for rel_str in &file_order {
-                if collection.file_texts.contains_key(rel_str) {
-                    continue;
-                }
-                if let Ok(rel_path) = RelativeResourcePath::parse(rel_str) {
-                    if let Some(text) = fetch_full_utf8_via_broker(
-                        &ctx,
-                        &root_handle,
-                        &rel_path,
-                        (lease_epoch, policy_epoch, capability_epoch),
-                    )
-                    .await?
-                    {
-                        collection.file_texts.insert(rel_str.clone(), text);
-                    }
-                }
-            }
-        }
-
-        let rendered_match_count: usize = grouped.values().map(Vec::len).sum();
-        ctx.progress
-            .emit(
-                format!(
-                    "matched {rendered_match_count} line(s) across {} file(s)",
-                    file_order.len()
-                ),
-                Some(rendered_match_count as u64),
-                None,
-            )
-            .await?;
-
         if file_order.is_empty() {
+            ctx.progress
+                .emit("matched 0 line(s) across 0 file(s)", Some(0), None)
+                .await?;
             let mut msg_parts = Vec::new();
             if offset > 0 && total_capped_matches > 0 {
                 msg_parts.push(format!(
@@ -649,6 +626,7 @@ impl Tool for GrepTool {
                 "truncated": false,
                 "has_more": false,
                 "respect_gitignore": respect_gitignore,
+                "include_hidden": include_hidden,
                 "hashline": use_hashline,
                 "matches": [],
             });
@@ -670,37 +648,76 @@ impl Tool for GrepTool {
             });
         }
 
+        let need_file_text =
+            context_lines > 0 || self.provenance_recorder.is_some() || self.read_observer.is_some();
+        let mut loaded_file_text_bytes: usize = 0;
+        let mut rendered_text_bytes: usize = 0;
+        let mut rendered_json_bytes: usize = 0;
+        let mut rendered_match_count: usize = 0;
+        let mut output_byte_capped = false;
+
         let mut output_sections = Vec::with_capacity(file_order.len());
-        let mut matches_json = Vec::with_capacity(rendered_match_count);
+        let mut matches_json = Vec::new();
 
         for rel_str in &file_order {
+            if output_byte_capped {
+                break;
+            }
             let Some(file_hits) = grouped.get(rel_str) else {
                 continue;
             };
-            let full_text = collection.file_texts.get(rel_str);
-            let file_hash = full_text.map(|text| compute_hashline_tag(text));
-            let file_lines: Option<Vec<&str>> = full_text.map(|text| text.lines().collect());
 
-            let mut section_lines = Vec::new();
-            if let Some(ref tag) = file_hash {
-                section_lines.push(format_hashline_header(rel_str, tag));
-            } else {
-                section_lines.push(format!("[{rel_str}]"));
-            }
-
-            // Collect deduplicated (line_no -> (is_match, line_text)) including context lines.
-            let mut display_rows: BTreeMap<u32, (bool, String)> = BTreeMap::new();
-            for hit in file_hits {
-                let mut match_obj = serde_json::json!({
-                    "path": rel_str,
-                    "line_number": hit.line_number,
-                    "line_text": hit.line_text,
-                });
-                if let (Some(col), Some(map)) = (hit.column, match_obj.as_object_mut()) {
-                    map.insert("column".to_owned(), serde_json::Value::Number(col.into()));
+            // Load at most ONE file at a time on demand within the cumulative byte budget (`CS-37`).
+            let full_text: Option<String> = if need_file_text {
+                let remaining_budget =
+                    MAX_GREP_TOTAL_FILE_TEXT_BYTES.saturating_sub(loaded_file_text_bytes);
+                let per_file_cap_bytes = MAX_GREP_FILE_BYTES.min(remaining_budget);
+                let loaded = if per_file_cap_bytes == 0 {
+                    None
+                } else if collection.used_local_confined {
+                    match registered_local {
+                        Some(local) => {
+                            read_local_utf8_bounded(&local.dir, rel_str, per_file_cap_bytes)?
+                        }
+                        None => None,
+                    }
+                } else if let Ok(rel_path) = RelativeResourcePath::parse(rel_str) {
+                    fetch_full_utf8_via_broker(
+                        &ctx,
+                        &root_handle,
+                        &rel_path,
+                        per_file_cap_bytes,
+                        epochs,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                if let Some(ref text_val) = loaded {
+                    loaded_file_text_bytes = loaded_file_text_bytes.saturating_add(text_val.len());
                 }
-                matches_json.push(match_obj);
+                loaded
+            } else {
+                None
+            };
 
+            let file_hash = full_text.as_deref().map(compute_hashline_tag);
+            let file_lines: Option<Vec<&str>> =
+                full_text.as_deref().map(|text| text.lines().collect());
+            let header = match file_hash {
+                Some(ref tag) => format_hashline_header(rel_str, tag),
+                None => format!("[{rel_str}]"),
+            };
+            let section_sep_bytes = if output_sections.is_empty() { 0 } else { 2 };
+
+            let mut display_rows: BTreeMap<u32, (bool, String)> = BTreeMap::new();
+            let mut file_accepted_hits: usize = 0;
+            let mut pending_text_bytes = rendered_text_bytes
+                .saturating_add(section_sep_bytes)
+                .saturating_add(header.len());
+
+            for hit in file_hits {
+                let mut candidate_rows: Vec<(u32, bool, String)> = Vec::new();
                 if let Some(ref lines) = file_lines {
                     let start_ctx = hit.line_number.saturating_sub(context_lines).max(1);
                     let total_u32 = u32::try_from(lines.len()).unwrap_or(u32::MAX);
@@ -714,35 +731,74 @@ impl Tool for GrepTool {
                         let is_match = line_no == hit.line_number;
                         let line_idx = line_no.saturating_sub(1) as usize;
                         if let Some(&src_line) = lines.get(line_idx) {
-                            display_rows
-                                .entry(line_no)
-                                .and_modify(|(existing_match, _)| {
-                                    if is_match {
-                                        *existing_match = true;
-                                    }
-                                })
-                                .or_insert_with(|| (is_match, src_line.to_owned()));
+                            candidate_rows.push((line_no, is_match, truncate_grep_line(src_line)));
                         }
                     }
                 } else {
-                    display_rows.insert(hit.line_number, (true, hit.line_text.clone()));
+                    candidate_rows.push((hit.line_number, true, hit.line_text.clone()));
+                }
+
+                let added_text_bytes: usize = candidate_rows
+                    .iter()
+                    .filter(|(line_no, _, _)| !display_rows.contains_key(line_no))
+                    .map(|(line_no, _, line_text)| {
+                        format_grep_row(use_hashline, *line_no, true, line_text)
+                            .len()
+                            .saturating_add(5)
+                    })
+                    .sum();
+                let added_json_bytes = rel_str
+                    .len()
+                    .saturating_add(hit.line_text.len())
+                    .saturating_add(MATCH_JSON_OVERHEAD_BYTES);
+
+                if pending_text_bytes.saturating_add(added_text_bytes) > MAX_GREP_OUTPUT_BYTES
+                    || rendered_json_bytes.saturating_add(added_json_bytes) > MAX_GREP_OUTPUT_BYTES
+                {
+                    output_byte_capped = true;
+                    break;
+                }
+
+                pending_text_bytes = pending_text_bytes.saturating_add(added_text_bytes);
+                rendered_json_bytes = rendered_json_bytes.saturating_add(added_json_bytes);
+                file_accepted_hits = file_accepted_hits.saturating_add(1);
+                rendered_match_count = rendered_match_count.saturating_add(1);
+
+                let mut match_obj = serde_json::json!({
+                    "path": rel_str,
+                    "line_number": hit.line_number,
+                    "line_text": hit.line_text,
+                });
+                if let (Some(col), Some(map)) = (hit.column, match_obj.as_object_mut()) {
+                    map.insert("column".to_owned(), serde_json::Value::Number(col.into()));
+                }
+                matches_json.push(match_obj);
+
+                for (line_no, is_match, line_text) in candidate_rows {
+                    display_rows
+                        .entry(line_no)
+                        .and_modify(|(existing_match, _)| {
+                            if is_match {
+                                *existing_match = true;
+                            }
+                        })
+                        .or_insert((is_match, line_text));
                 }
             }
 
+            if file_accepted_hits == 0 {
+                break;
+            }
+
+            let mut section_lines = Vec::with_capacity(display_rows.len().saturating_add(2));
+            section_lines.push(header);
             let mut prev_line: Option<u32> = None;
             let mut seen_lines = Vec::with_capacity(display_rows.len());
             for (line_no, (is_match, line_text)) in display_rows {
                 if prev_line.is_some_and(|prev| line_no > prev.saturating_add(1)) {
                     section_lines.push("...".to_owned());
                 }
-                let formatted = if use_hashline {
-                    format_hashline_line(u64::from(line_no), &line_text)
-                } else if is_match {
-                    format!("{line_no}:{line_text}")
-                } else {
-                    format!("{line_no}-{line_text}")
-                };
-                section_lines.push(formatted);
+                section_lines.push(format_grep_row(use_hashline, line_no, is_match, &line_text));
                 seen_lines.push(line_no);
                 prev_line = Some(line_no);
             }
@@ -752,37 +808,63 @@ impl Tool for GrepTool {
                     "… (per-file match cap of {per_file_cap} reached for `{rel_str}`)"
                 ));
             }
-            output_sections.push(section_lines.join("\n"));
+            let section_text = section_lines.join("\n");
+            rendered_text_bytes = rendered_text_bytes
+                .saturating_add(section_sep_bytes)
+                .saturating_add(section_text.len());
+            output_sections.push(section_text);
 
-            // Emit read-provenance callbacks so subsequent edits know these lines were seen.
+            // Emit read-provenance callbacks strictly for the rendered lines of this file.
             if let Ok(rel_path) = RelativeResourcePath::parse(rel_str) {
                 if let Some(recorder) = &self.provenance_recorder {
                     recorder(&GrepProvenanceRecord {
                         root_handle: root_handle.clone(),
                         relative_path: rel_path,
-                        file_text: full_text.cloned(),
+                        file_text: full_text.clone(),
                         file_hash,
                         seen_lines: seen_lines.clone(),
                     });
                 }
-                if let (Some(observer), Some(text)) = (&self.read_observer, full_text) {
-                    observer(rel_str, text, Some(&seen_lines));
+                if let (Some(observer), Some(ref text_val)) = (&self.read_observer, &full_text) {
+                    observer(rel_str, text_val, Some(&seen_lines));
                 }
             }
         }
 
+        let rendered_file_count = output_sections.len();
+        let actual_page_end = offset.saturating_add(rendered_match_count);
+        let has_more = actual_page_end < total_capped_matches
+            || collection.backend_truncated
+            || output_byte_capped;
+        let next_offset = (actual_page_end < total_capped_matches).then_some(actual_page_end);
+
+        ctx.progress
+            .emit(
+                format!(
+                    "matched {rendered_match_count} line(s) across {rendered_file_count} file(s)"
+                ),
+                Some(rendered_match_count as u64),
+                None,
+            )
+            .await?;
+
         let mut text = output_sections.join("\n\n");
         if has_more {
             if let Some(next) = next_offset {
+                let prefix = if output_byte_capped {
+                    "Output truncated at byte limit; showing"
+                } else {
+                    "Showing"
+                };
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "writing into a String is infallible"
                 )]
                 let _ = write!(
                     text,
-                    "\n\n[Showing matches {}-{} of {}; pass `offset: {next}` for more]",
+                    "\n\n[{prefix} matches {}-{} of {}; pass `offset: {next}` for more]",
                     offset.saturating_add(1),
-                    page_end,
+                    actual_page_end,
                     total_capped_matches
                 );
             } else {
@@ -797,15 +879,17 @@ impl Tool for GrepTool {
             "pattern": input.pattern,
             "match_count": rendered_match_count,
             "total_matches": total_capped_matches,
-            "file_count": file_order.len(),
+            "file_count": rendered_file_count,
             "files_scanned": collection.files_scanned,
             "offset": offset,
             "limit": limit,
             "max_matches_per_file": per_file_cap,
             "context_lines": context_lines,
             "respect_gitignore": respect_gitignore,
+            "include_hidden": include_hidden,
             "hashline": use_hashline,
             "truncated": truncated,
+            "output_truncated": output_byte_capped,
             "has_more": has_more,
             "capped_files": capped_file_list,
             "matches": matches_json,

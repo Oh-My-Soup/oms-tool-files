@@ -411,7 +411,7 @@ fn parse_single_line_range(part: &str) -> Result<LineRange, SdkError> {
 }
 
 /// Sort `ranges` by `start_line` and merge overlapping or adjacent intervals.
-pub(crate) fn merge_line_ranges(mut ranges: Vec<LineRange>) -> Vec<LineRange> {
+fn merge_line_ranges(mut ranges: Vec<LineRange>) -> Vec<LineRange> {
     if ranges.is_empty() {
         return ranges;
     }

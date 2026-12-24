@@ -25,8 +25,8 @@ pub struct GlobFilterSet {
 }
 
 impl GlobFilterSet {
-    /// Parse raw glob strings (supporting `;`-delimited or `,`-delimited lists outside `{...}`
-    /// braces, plus leading `!` exclusions) and validate every pattern fail-closed.
+    /// Parse raw glob strings (supporting `;`-delimited lists outside `{...}` braces and `[...]`
+    /// character classes, plus leading `!` exclusions) and validate every pattern fail-closed.
     pub fn parse(
         inline_spec: Option<&str>,
         extra_globs: Option<&[String]>,
@@ -79,6 +79,43 @@ impl GlobFilterSet {
         }
     }
 
+    /// Build a full-relative-path glob pattern suitable for [`oms_sdk::HostFsGlobRequest::pattern`].
+    ///
+    /// Brokers such as `oms-security-runtime::fs_broker::search::glob_under_root` match
+    /// `HostFsGlobRequest::pattern` against full paths relative to `relative_path`, so slash-less
+    /// patterns like `"*.rs"` are expanded to `"**/*.rs"` and redundant leading `"./"` or `"/"`
+    /// prefixes are stripped. When zero or multiple include patterns are present, returns `"**/*"`
+    /// so local post-filtering applies all includes accurately.
+    pub(crate) fn broker_glob_pattern(&self) -> String {
+        let Some(raw) = self.single_include() else {
+            return "**/*".to_owned();
+        };
+        let normalized = normalize_glob_pattern_str(raw);
+        if normalized.is_empty() {
+            return "**/*".to_owned();
+        }
+        if !normalized.contains('/') && normalized != "**" {
+            format!("**/{normalized}")
+        } else {
+            normalized.to_owned()
+        }
+    }
+
+    /// Build a normalized single-pattern filter suitable for
+    /// [`oms_sdk::HostFsGrepRequest::path_glob`], or `None` when zero or multiple includes exist.
+    pub(crate) fn broker_grep_path_glob(&self) -> Option<String> {
+        let raw = self.single_include()?;
+        let normalized = normalize_glob_pattern_str(raw);
+        if normalized.is_empty() {
+            return None;
+        }
+        if !normalized.contains('/') && normalized != "**" {
+            Some(format!("**/{normalized}"))
+        } else {
+            Some(normalized.to_owned())
+        }
+    }
+
     /// Returns `true` when `rel_path` matches at least one include pattern (or `includes` is empty)
     /// and does NOT match any exclusion pattern.
     pub fn matches(&self, rel_path: &str) -> bool {
@@ -99,9 +136,19 @@ impl GlobFilterSet {
     }
 
     /// Convert exclusions into `oms_platform_fs_safe::WalkConfig::exclude_patterns` format
-    /// (positive exclude rules without leading `!`).
+    /// (positive exclude rules without leading `!` or redundant `./`).
     pub fn walk_exclude_patterns(&self) -> Vec<String> {
-        self.excludes.clone()
+        self.excludes
+            .iter()
+            .map(|pattern| {
+                let mut stripped = pattern.as_str();
+                while let Some(rest) = stripped.strip_prefix("./") {
+                    stripped = rest;
+                }
+                stripped.to_owned()
+            })
+            .filter(|pattern| !pattern.is_empty())
+            .collect()
     }
 }
 
@@ -129,10 +176,13 @@ fn classify_pattern_token(
     Ok(())
 }
 
-/// Split `;`-separated glob patterns without splitting inside `{a,b}` brace groups.
+/// Split `;`-separated glob patterns without splitting inside `{a,b}` brace groups or `[...]`
+/// character classes.
 fn split_glob_tokens(input: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut brace_depth: usize = 0;
+    let mut in_class = false;
+    let mut class_first = false;
     let mut start: usize = 0;
     let mut escaped = false;
 
@@ -141,8 +191,22 @@ fn split_glob_tokens(input: &str) -> Vec<&str> {
             escaped = false;
             continue;
         }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if ch == ']' && !class_first {
+                in_class = false;
+            }
+            class_first = false;
+            continue;
+        }
         match ch {
-            '\\' => escaped = true,
+            '[' => {
+                in_class = true;
+                class_first = true;
+            }
             '{' => brace_depth = brace_depth.saturating_add(1),
             '}' => brace_depth = brace_depth.saturating_sub(1),
             ';' if brace_depth == 0 => {
@@ -160,8 +224,17 @@ fn split_glob_tokens(input: &str) -> Vec<&str> {
     tokens
 }
 
+/// Strip redundant leading `./`, leading `/`, and trailing `/` from a glob pattern.
+fn normalize_glob_pattern_str(pattern: &str) -> &str {
+    let mut trimmed = pattern;
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed.trim_end_matches('/').trim_start_matches('/')
+}
+
 /// Validate glob syntax and byte bounds fail-closed (`CS-34`, `CS-37`).
-pub(crate) fn validate_glob_pattern(pattern: &str) -> Result<(), SdkError> {
+fn validate_glob_pattern(pattern: &str) -> Result<(), SdkError> {
     if pattern.is_empty() {
         return Err(SdkError::InvalidArgument(
             "glob pattern must not be empty".into(),
@@ -177,6 +250,12 @@ pub(crate) fn validate_glob_pattern(pattern: &str) -> Result<(), SdkError> {
         return Err(SdkError::InvalidArgument(
             "glob pattern must not contain NUL bytes".into(),
         ));
+    }
+    let normalized = normalize_glob_pattern_str(pattern);
+    if pattern.starts_with('!') || normalized.starts_with('!') {
+        return Err(SdkError::InvalidArgument(format!(
+            "malformed glob pattern `{pattern}`: unexpected leading `!` (use a single leading `!` for exclusion, or `\\!` for a literal `!`)"
+        )));
     }
 
     // Verify balanced brackets/braces and no trailing escape.
@@ -248,18 +327,14 @@ pub(crate) fn validate_glob_pattern(pattern: &str) -> Result<(), SdkError> {
 /// matching either the full path or the basename), while patterns containing `/` match against
 /// the full relative path (supporting `**`, `*`, `?`, `[abc]`, `{a,b}`).
 fn matches_include_pattern(pattern: &str, rel_path: &str) -> bool {
-    let trimmed = pattern
-        .strip_prefix("./")
-        .unwrap_or(pattern)
-        .trim_end_matches('/');
-    if trimmed.is_empty() {
+    let normalized = normalize_glob_pattern_str(pattern);
+    if normalized.is_empty() {
         return false;
     }
-    if !trimmed.contains('/') {
+    if !normalized.contains('/') {
         let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-        return glob_match(trimmed, basename) || glob_match(trimmed, rel_path);
+        return glob_match(normalized, basename) || glob_match(normalized, rel_path);
     }
-    let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed);
     glob_match(normalized, rel_path)
 }
 
@@ -269,25 +344,29 @@ fn matches_include_pattern(pattern: &str, rel_path: &str) -> bool {
 /// ancestor directory segment matches. Patterns with `/` exclude exact matches and descendants
 /// beneath a matched directory prefix.
 fn matches_exclude_pattern(pattern: &str, rel_path: &str) -> bool {
-    let trimmed = pattern
-        .strip_prefix("./")
-        .unwrap_or(pattern)
-        .trim_end_matches('/');
-    if trimmed.is_empty() {
+    let normalized = normalize_glob_pattern_str(pattern);
+    if normalized.is_empty() {
         return false;
     }
-    if !trimmed.contains('/') {
+    if !normalized.contains('/') {
         return rel_path
             .split('/')
-            .any(|segment| glob_match(trimmed, segment));
+            .any(|segment| glob_match(normalized, segment));
     }
-    let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed);
     if glob_match(normalized, rel_path) {
         return true;
     }
     rel_path
         .strip_prefix(normalized)
         .is_some_and(|prefix_rest| prefix_rest.starts_with('/'))
+}
+
+/// Returns `true` when any slash-separated segment of `rel_path` is a dotfile or hidden directory
+/// (starting with `.` and longer than one byte, excluding `"."`).
+pub(crate) fn has_hidden_component(rel_path: &str) -> bool {
+    rel_path
+        .split('/')
+        .any(|segment| segment.starts_with('.') && segment.len() > 1)
 }
 
 /// Escape glob metacharacters in a literal path so `**/{escaped}` performs a literal suffix match.

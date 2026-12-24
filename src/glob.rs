@@ -8,22 +8,25 @@ use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
-    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilityEpoch, CapabilitySpec, ConflictFootprint, ContentBlock,
+    FsConstraints, LeaseEpoch, MountMode, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
+    SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_platform_fs_safe::{
     DEFAULT_WALK_MAX_DEPTH, EntryKind, FsSafeError, SafeDir, WalkConfig, WalkLimitReason,
     walk_confined,
 };
 use oms_sdk::{
-    HostFsEntryKind, HostFsGlobRequest, HostFsStatRequest, SdkError, Tool, ToolExecutionContext,
+    HostFsEntryKind, HostFsGlobRequest, HostFsListRequest, HostFsStatRequest, SdkError, Tool,
+    ToolExecutionContext, fs_grant::authorize_fs_glob,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     DEFAULT_ROOT_HANDLE, extract_fencing_epochs,
-    glob_filter::{GlobFilterSet, strip_scope_prefix, top_level_sibling_exclusions},
+    glob_filter::{
+        GlobFilterSet, has_hidden_component, strip_scope_prefix, top_level_sibling_exclusions,
+    },
     resolve_root_handle, workspace_read,
 };
 
@@ -158,6 +161,9 @@ impl GlobTool {
 
     /// Register a confined [`SafeDir`] for `root_handle` to run `walk_confined` directly for
     /// in-process hosts without a separate `fs_glob` broker implementation.
+    ///
+    /// Execution still revalidates fencing epochs, `root_handle`, and directory-listing authority
+    /// via [`oms_sdk::HostCapProxy::fs_list`] before touching `dir`.
     pub fn with_direct_confined_root(
         mut self,
         root_handle: ResourceHandleId,
@@ -360,19 +366,37 @@ impl Tool for GlobTool {
         }
 
         let registered_local = self.confined_roots.get(&root_handle);
+        let epochs = (lease_epoch, policy_epoch, capability_epoch);
         let mut outcome = match registered_local {
-            Some(local) if local.mode == ConfinedRootMode::Direct => run_local_confined_glob(
-                &local.dir,
-                &relative_path,
-                &filter_set,
-                include_hidden,
-                respect_gitignore,
-                file_type,
-            )?,
+            Some(local) if local.mode == ConfinedRootMode::Direct || !respect_gitignore => {
+                authorize_local_glob(&invocation, &ctx, &root_handle, &relative_path, epochs)
+                    .await?;
+                let local_outcome = run_local_confined_glob(
+                    &local.dir,
+                    &relative_path,
+                    &filter_set,
+                    include_hidden,
+                    respect_gitignore,
+                    file_type,
+                )?;
+                verify_nested_list_authority(
+                    &ctx,
+                    &root_handle,
+                    &relative_path,
+                    &local_outcome.entries,
+                    epochs,
+                )
+                .await?;
+                local_outcome
+            }
             maybe_local => {
-                let broker_pattern = filter_set
-                    .single_include()
-                    .map_or_else(|| "**/*".to_owned(), str::to_owned);
+                if !respect_gitignore {
+                    return Err(SdkError::InvalidArgument(
+                        "glob `respect_gitignore: false` is not supported in brokered-only mode because HostFsGlobRequest enforces `.gitignore` rules; register a confined root or omit `respect_gitignore`"
+                            .into(),
+                    ));
+                }
+                let broker_pattern = filter_set.broker_glob_pattern();
                 let fetch_limit = max_results
                     .saturating_mul(2)
                     .clamp(200, BROKER_GLOB_FETCH_CAP);
@@ -400,20 +424,37 @@ impl Tool for GlobTool {
                             &filter_set,
                             include_hidden,
                             file_type,
-                            (lease_epoch, policy_epoch, capability_epoch),
+                            epochs,
                         )
                         .await?
                     }
                     Err(err) if is_fs_glob_unsupported(&err) => {
                         if let Some(local) = maybe_local {
-                            run_local_confined_glob(
+                            authorize_local_glob(
+                                &invocation,
+                                &ctx,
+                                &root_handle,
+                                &relative_path,
+                                epochs,
+                            )
+                            .await?;
+                            let local_outcome = run_local_confined_glob(
                                 &local.dir,
                                 &relative_path,
                                 &filter_set,
                                 include_hidden,
                                 respect_gitignore,
                                 file_type,
-                            )?
+                            )?;
+                            verify_nested_list_authority(
+                                &ctx,
+                                &root_handle,
+                                &relative_path,
+                                &local_outcome.entries,
+                                epochs,
+                            )
+                            .await?;
+                            local_outcome
                         } else {
                             return Err(err);
                         }
@@ -536,11 +577,7 @@ async fn run_broker_glob_postprocess(
     filter_set: &GlobFilterSet,
     include_hidden: bool,
     file_type: GlobFileType,
-    epochs: (
-        oms_contracts::LeaseEpoch,
-        oms_contracts::PolicyEpoch,
-        oms_contracts::CapabilityEpoch,
-    ),
+    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
 ) -> Result<GlobSearchOutcome, SdkError> {
     let mut matched = Vec::new();
     for entry in resp.entries {
@@ -607,6 +644,76 @@ async fn run_broker_glob_postprocess(
         limit_reason: resp.truncated.then_some("broker_truncated"),
         ranked_by_mtime,
     })
+}
+
+async fn authorize_local_glob(
+    invocation: &ToolInvocation,
+    ctx: &ToolExecutionContext,
+    root_handle: &ResourceHandleId,
+    scope_dir: &RelativeResourcePath,
+    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+) -> Result<(), SdkError> {
+    if !invocation.granted_capabilities.is_empty()
+        && !authorize_fs_glob(
+            &invocation.granted_capabilities,
+            root_handle,
+            scope_dir,
+            true,
+        )
+    {
+        return Err(SdkError::CapabilityDenied(format!(
+            "glob under `{}` on root `{root_handle}` denied by granted capabilities",
+            scope_dir.as_str()
+        )));
+    }
+    ctx.host_caps
+        .fs_list(HostFsListRequest {
+            root_handle: root_handle.clone(),
+            relative_path: scope_dir.clone(),
+            max_entries: 1,
+            lease_epoch: epochs.0,
+            policy_epoch: epochs.1,
+            capability_epoch: epochs.2,
+        })
+        .await
+        .map(|_| ())
+}
+
+async fn verify_nested_list_authority(
+    ctx: &ToolExecutionContext,
+    root_handle: &ResourceHandleId,
+    scope_dir: &RelativeResourcePath,
+    entries: &[RankedGlobEntry],
+    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+) -> Result<(), SdkError> {
+    let nested_dir = entries.iter().find_map(|entry| {
+        let rel_under_scope = strip_scope_prefix(scope_dir, &entry.relative_path)?;
+        let (first_child, _) = rel_under_scope.split_once('/')?;
+        let full_dir = if scope_dir.is_root() {
+            first_child.to_owned()
+        } else {
+            format!("{}/{first_child}", scope_dir.as_str())
+        };
+        RelativeResourcePath::parse(&full_dir).ok()
+    });
+    let Some(subdir) = nested_dir else {
+        return Ok(());
+    };
+    match ctx
+        .host_caps
+        .fs_list(HostFsListRequest {
+            root_handle: root_handle.clone(),
+            relative_path: subdir,
+            max_entries: 1,
+            lease_epoch: epochs.0,
+            policy_epoch: epochs.1,
+            capability_epoch: epochs.2,
+        })
+        .await
+    {
+        Ok(_) | Err(SdkError::NotFound(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn run_local_confined_glob(
@@ -694,12 +801,6 @@ fn compare_ranked_entry(left: &RankedGlobEntry, right: &RankedGlobEntry) -> Orde
         (None, Some(_)) => Ordering::Greater,
         (None, None) => left.relative_path.cmp(&right.relative_path),
     }
-}
-
-fn has_hidden_component(rel_path: &str) -> bool {
-    rel_path
-        .split('/')
-        .any(|segment| segment.starts_with('.') && segment.len() > 1)
 }
 
 const fn map_walk_kind(kind: EntryKind) -> HostFsEntryKind {

@@ -1,16 +1,21 @@
 //! Internal URI read execution and multimodal image output formatting helpers for `read_file`.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, string::FromUtf8Error, sync::Arc};
 
 use oms_contracts::{
-    BlobRef, CapabilityEpoch, ContentBlock, ContentDigest, LeaseEpoch, PolicyEpoch,
+    BlobRef, CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, LeaseEpoch, PolicyEpoch,
     RelativeResourcePath, ResourceHandleId, ToolArtifact, ToolInvocation, ToolOutput,
 };
 use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, EntryKind, SafeDir, WalkConfig, walk_confined};
 use oms_provider_support::media::AllowedImageMime;
-use oms_sdk::{HostFsEntryKind, HostFsGlobRequest, SdkError, ToolExecutionContext};
+use oms_sdk::{
+    HostFsEntryKind, HostFsGlobRequest, HostFsListRequest, HostFsReadRequest, SdkError,
+    ToolExecutionContext,
+    fs_grant::{authorize_fs_glob, authorize_fs_read},
+};
 
 use crate::{
+    MAX_HASHLINE_FILE_BYTES, MAX_READ_BYTES_CAP,
     glob::is_fs_glob_unsupported,
     glob_filter::escape_glob_literal,
     hashline::{
@@ -30,6 +35,9 @@ const MAX_FUZZY_SUFFIX_CANDIDATES: u32 = 5;
 /// Maximum entries scanned when using a local confined `SafeDir` fallback for suffix lookup.
 const LOCAL_SUFFIX_WALK_ENTRIES: usize = 5_000;
 
+/// Maximum suffix candidates probed against `HostCapProxy::fs_read` before stopping (`CS-37`).
+const MAX_SUFFIX_CANDIDATE_PROBES: usize = 32;
+
 pub(crate) fn truncate_utf8_to_max_bytes(
     mut text: String,
     max_len: usize,
@@ -47,13 +55,43 @@ pub(crate) fn truncate_utf8_to_max_bytes(
     text
 }
 
+/// Compute the 1-based line numbers from `lf_full` that were completely displayed within a
+/// byte-truncated prefix `truncated_raw`.
+pub(crate) fn complete_displayed_lines_in_prefix(lf_full: &str, truncated_raw: &str) -> Vec<u32> {
+    let lf_prefix = normalize_lf_no_bom(truncated_raw);
+    if lf_prefix.is_empty() {
+        return Vec::new();
+    }
+    let mut complete_lines = lf_prefix.bytes().filter(|&byte| byte == b'\n').count();
+    if !lf_prefix.ends_with('\n') {
+        let next_byte = lf_full.as_bytes().get(lf_prefix.len()).copied();
+        if next_byte.is_none() || next_byte == Some(b'\n') {
+            complete_lines = complete_lines.saturating_add(1);
+        }
+    }
+    let count_u32 = u32::try_from(complete_lines).unwrap_or(u32::MAX);
+    (1..=count_u32).collect()
+}
+
 pub(crate) async fn find_suffix_match_candidates(
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     missing_path: &RelativeResourcePath,
+    granted_capabilities: &[CapabilitySpec],
     confined_roots: Option<&BTreeMap<ResourceHandleId, Arc<SafeDir>>>,
     epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
 ) -> Result<Vec<String>, SdkError> {
+    if !granted_capabilities.is_empty()
+        && !authorize_fs_glob(
+            granted_capabilities,
+            root_handle,
+            &RelativeResourcePath::root(),
+            true,
+        )
+    {
+        return Ok(Vec::new());
+    }
+
     let suffix = missing_path.as_str();
     let suffix_slash = format!("/{suffix}");
     let escaped = escape_glob_literal(suffix);
@@ -73,7 +111,7 @@ pub(crate) async fn find_suffix_match_candidates(
         })
         .await;
 
-    let mut matches: Vec<String> = match broker_glob {
+    let mut raw_matches: Vec<String> = match broker_glob {
         Ok(resp) => resp
             .entries
             .into_iter()
@@ -86,6 +124,23 @@ pub(crate) async fn find_suffix_match_candidates(
             let Some(safe_dir) = confined_roots.and_then(|map| map.get(root_handle)) else {
                 return Ok(Vec::new());
             };
+            // Prove root-level `fs_list` authorization and live fencing epochs before walking.
+            match ctx
+                .host_caps
+                .fs_list(HostFsListRequest {
+                    root_handle: root_handle.clone(),
+                    relative_path: RelativeResourcePath::root(),
+                    max_entries: 1,
+                    lease_epoch: epochs.0,
+                    policy_epoch: epochs.1,
+                    capability_epoch: epochs.2,
+                })
+                .await
+            {
+                Ok(_) => {}
+                Err(SdkError::StaleEpoch(msg)) => return Err(SdkError::StaleEpoch(msg)),
+                Err(_) => return Ok(Vec::new()),
+            }
             let config = WalkConfig {
                 max_depth: DEFAULT_WALK_MAX_DEPTH,
                 max_entries: LOCAL_SUFFIX_WALK_ENTRIES,
@@ -108,10 +163,46 @@ pub(crate) async fn find_suffix_match_candidates(
         Err(_) => return Ok(Vec::new()),
     };
 
-    matches.sort();
-    matches.dedup();
-    matches.truncate(MAX_FUZZY_SUFFIX_CANDIDATES as usize);
-    Ok(matches)
+    raw_matches.sort();
+    raw_matches.dedup();
+
+    // Authorize every surfaced candidate against granted capabilities and `fs_read` so
+    // restricted subpaths, extensions, or subdirectories are never leaked in error suggestions.
+    let mut authorized = Vec::new();
+    for candidate in raw_matches.into_iter().take(MAX_SUFFIX_CANDIDATE_PROBES) {
+        let Ok(cand_path) = RelativeResourcePath::parse(&candidate) else {
+            continue;
+        };
+        if !granted_capabilities.is_empty()
+            && !authorize_fs_read(granted_capabilities, root_handle, &cand_path, 1)
+        {
+            continue;
+        }
+        match ctx
+            .host_caps
+            .fs_read(HostFsReadRequest {
+                root_handle: root_handle.clone(),
+                relative_path: cand_path,
+                offset: 0,
+                max_bytes: 1,
+                lease_epoch: epochs.0,
+                policy_epoch: epochs.1,
+                capability_epoch: epochs.2,
+            })
+            .await
+        {
+            Ok(_) => {
+                authorized.push(candidate);
+                if authorized.len() >= MAX_FUZZY_SUFFIX_CANDIDATES as usize {
+                    break;
+                }
+            }
+            Err(SdkError::StaleEpoch(msg)) => return Err(SdkError::StaleEpoch(msg)),
+            Err(_) => {}
+        }
+    }
+
+    Ok(authorized)
 }
 
 pub(crate) async fn build_image_tool_output(
@@ -214,6 +305,7 @@ pub(crate) async fn build_image_tool_output(
 pub(crate) struct InternalUriReadOptions<'opts> {
     pub(crate) uri_resolver: Option<&'opts Arc<dyn InternalUriResolver>>,
     pub(crate) wants_hashline: bool,
+    pub(crate) offset: u64,
     pub(crate) offset_line: Option<u32>,
     pub(crate) limit_lines: Option<u32>,
     pub(crate) max_len: usize,
@@ -245,12 +337,19 @@ pub(crate) async fn execute_internal_uri_read(
 
     match resource.content {
         ResolvedInternalContent::Blocks(blocks) => {
+            if options.offset > 0 {
+                return Err(SdkError::InvalidArgument(
+                    "read_file byte offset > 0 is not supported for non-text internal URI blocks"
+                        .into(),
+                ));
+            }
             let mut details_json = serde_json::json!({
                 "path": resource.display_path,
                 "uri": parsed_uri.canonical_uri,
                 "scheme": parsed_uri.scheme.as_str(),
                 "media_type": resource.media_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
                 "format": "blocks",
+                "offset": 0,
                 "truncated": false,
             });
             merge_metadata(&mut details_json, resource.metadata);
@@ -263,6 +362,31 @@ pub(crate) async fn execute_internal_uri_read(
         }
         ResolvedInternalContent::Text(raw_text) => {
             let total_size = raw_text.len() as u64;
+            if options.offset > 0 {
+                let (text, truncated) =
+                    slice_utf8_at_offset(&raw_text, options.offset, options.max_len)?;
+                let bytes_read = text.len() as u64;
+                let mut details_json = serde_json::json!({
+                    "path": resource.display_path,
+                    "uri": parsed_uri.canonical_uri,
+                    "scheme": parsed_uri.scheme.as_str(),
+                    "media_type": resource.media_type.unwrap_or_else(|| "text/plain".to_owned()),
+                    "bytes_read": bytes_read,
+                    "total_size_bytes": total_size,
+                    "truncated": truncated,
+                    "encoding": "utf-8",
+                    "offset": options.offset,
+                    "format": "raw",
+                });
+                merge_metadata(&mut details_json, resource.metadata);
+                return Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                });
+            }
+
             let lf_text = normalize_lf_no_bom(&raw_text);
             let tag = compute_hashline_tag(&lf_text);
             let total_lines = u32::try_from(lf_text.lines().count()).unwrap_or(u32::MAX);
@@ -354,6 +478,7 @@ pub(crate) async fn execute_internal_uri_read(
                 "total_size_bytes": total_size,
                 "truncated": truncated,
                 "encoding": "utf-8",
+                "offset": 0,
                 "format": format_label,
                 "file_hash": tag,
             });
@@ -378,10 +503,126 @@ pub(crate) async fn execute_internal_uri_read(
     }
 }
 
+fn slice_utf8_at_offset(
+    raw_text: &str,
+    offset: u64,
+    max_len: usize,
+) -> Result<(String, bool), SdkError> {
+    let total = raw_text.len();
+    let start = usize::try_from(offset).unwrap_or(total).min(total);
+    if start == total {
+        return Ok((String::new(), false));
+    }
+    if !raw_text.is_char_boundary(start) {
+        return Err(SdkError::InvalidArgument(format!(
+            "read_file byte offset {offset} does not fall on a UTF-8 character boundary"
+        )));
+    }
+    let mut end = start.saturating_add(max_len).min(total);
+    while end > start && !raw_text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let slice = raw_text.get(start..end).unwrap_or("");
+    let truncated = end < total;
+    Ok((slice.to_owned(), truncated))
+}
+
 fn merge_metadata(target: &mut serde_json::Value, extra: serde_json::Value) {
     if let (Some(dst), serde_json::Value::Object(src)) = (target.as_object_mut(), extra) {
         for (key, value) in src {
             dst.entry(key).or_insert(value);
         }
     }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal broker chunking helper")]
+pub(crate) async fn read_file_chunks(
+    ctx: &ToolExecutionContext,
+    root_handle: &ResourceHandleId,
+    relative_path: &RelativeResourcePath,
+    offset: u64,
+    max_bytes: u32,
+    read_whole: bool,
+    must_have_whole: bool,
+    is_image_candidate: bool,
+    whole_cap: usize,
+    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+) -> Result<(Vec<u8>, bool, u64), SdkError> {
+    let max_len = max_bytes as usize;
+    let mut raw_bytes = Vec::new();
+    let truncated;
+    let total_size;
+
+    loop {
+        let chunk_cap = if read_whole {
+            let remaining = whole_cap.saturating_sub(raw_bytes.len());
+            u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
+                .unwrap_or(MAX_READ_BYTES_CAP)
+        } else {
+            max_bytes
+        };
+        let resp = ctx
+            .host_caps
+            .fs_read(HostFsReadRequest {
+                root_handle: root_handle.clone(),
+                relative_path: relative_path.clone(),
+                offset: offset.saturating_add(raw_bytes.len() as u64),
+                max_bytes: chunk_cap,
+                lease_epoch: epochs.0,
+                policy_epoch: epochs.1,
+                capability_epoch: epochs.2,
+            })
+            .await?;
+        let is_empty_chunk = resp.content.is_empty();
+        raw_bytes.extend_from_slice(&resp.content);
+
+        if !read_whole {
+            truncated = !resp.eof;
+            total_size = resp.total_size;
+            break;
+        }
+        let exceeds_limit = usize::try_from(resp.total_size)
+            .map_or(true, |total| total > whole_cap)
+            || raw_bytes.len() > whole_cap;
+        if exceeds_limit {
+            if is_image_candidate {
+                return Err(SdkError::InvalidArgument(format!(
+                    "image file `{}` ({} bytes) exceeds maximum image read size ({whole_cap} bytes)",
+                    relative_path.as_str(),
+                    resp.total_size
+                )));
+            }
+            if must_have_whole {
+                return Err(SdkError::InvalidArgument(format!(
+                    "file `{}` ({} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
+                    relative_path.as_str(),
+                    resp.total_size
+                )));
+            }
+            raw_bytes.truncate(max_len);
+        }
+        if exceeds_limit || resp.eof || is_empty_chunk {
+            truncated = (raw_bytes.len() as u64) < resp.total_size;
+            total_size = resp.total_size;
+            break;
+        }
+    }
+
+    Ok((raw_bytes, truncated, total_size))
+}
+
+/// The text of `bytes`, or the bytes if they are not UTF-8.
+///
+/// If more of the file follows, the last character can be incomplete. It is left out, so that the
+/// next read can start with it.
+pub(crate) fn decode_utf8(bytes: Vec<u8>, more_follows: bool) -> Result<String, Vec<u8>> {
+    String::from_utf8(bytes).or_else(|error| {
+        let complete = error.utf8_error().valid_up_to();
+        let is_cut = error.utf8_error().error_len().is_none();
+        let mut bytes = error.into_bytes();
+        if more_follows && is_cut && complete > 0 {
+            bytes.truncate(complete);
+        }
+        String::from_utf8(bytes).map_err(FromUtf8Error::into_bytes)
+    })
 }

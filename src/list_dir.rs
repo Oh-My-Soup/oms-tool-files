@@ -2,9 +2,9 @@
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, RelativeResourcePath,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
 use oms_sdk::{HostFsListRequest, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
@@ -81,6 +81,46 @@ impl Tool for ListDirTool {
                 },
             }],
         }
+    }
+
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input: ListDirInput = serde_json::from_value(arguments.clone()).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid list_dir arguments: {error}"))
+        })?;
+        let root_handle = ResourceHandleId::new(input.root_handle)?;
+        let relative_path = match input.path {
+            None => RelativeResourcePath::root(),
+            Some(raw) => RelativeResourcePath::parse(&raw)?,
+        };
+        if matches!(input.max_entries, Some(0)) {
+            return Err(SdkError::InvalidArgument(
+                "list_dir max_entries must be >= 1".into(),
+            ));
+        }
+        Ok(vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: (!relative_path.is_root()).then_some(relative_path),
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: false,
+                allowed_extensions: Vec::new(),
+            },
+        }])
+    }
+
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        let root_handle = arguments
+            .get("root_handle")
+            .and_then(serde_json::Value::as_str)?;
+        let resolved = ResourceHandleId::new(root_handle).ok()?;
+        Some(ConflictFootprint {
+            read_resources: vec![resolved],
+            ..ConflictFootprint::default()
+        })
     }
 
     async fn execute(
