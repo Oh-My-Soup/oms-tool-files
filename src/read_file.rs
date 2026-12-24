@@ -1,6 +1,17 @@
-//! The `read_file` tool.
+//! The enhanced brokered `read_file` tool.
+//!
+//! Supports:
+//! - Default `"workspace"` `root_handle` when omitted (explicit `root_handle` still works).
+//! - Inline path selectors (`path.rs:10-50`, `path.rs:-20`, `path.rs:10-20,40-50`,
+//!   `path.rs:conflicts`, `path.rs:raw`, and compounds like `path.rs:10-50:raw`).
+//! - Fuzzy suffix-match path fallback on unique match (or suggestion list on ambiguous matches).
+//! - Jupyter `.ipynb` clean editable cell projection (`# %% [code|markdown|raw] cell:N`).
+//! - Real multimodal [`oms_contracts::ContentBlock::ImageRef`] return for raster images
+//!   (PNG/JPEG/WebP/GIF) with bounded byte cap and optional [`ImageBlobRecorder`] persistence.
+//! - Pluggable [`InternalUriResolver`] dispatch (`help://`, `skill://`, `local://`, `spill://`,
+//!   `mcp://`, `proc://`, `rule://`, `memory://`) with fail-closed default when unregistered.
 
-use std::{string::FromUtf8Error, sync::Arc};
+use std::{collections::BTreeMap, string::FromUtf8Error, sync::Arc};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -9,12 +20,33 @@ use oms_contracts::{
     ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
     ToolOutput,
 };
+use oms_platform_fs_safe::SafeDir;
 use oms_sdk::{HostFsReadRequest, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use crate::{
     DEFAULT_ROOT_HANDLE, extract_fencing_epochs,
-    hashline::{compute_hashline_tag, format_hashline_window, normalize_lf_no_bom},
+    hashline::{
+        compute_hashline_tag, format_hashline_ranges, format_hashline_window, format_raw_ranges,
+        normalize_lf_no_bom,
+    },
+    image_read::{
+        DEFAULT_MAX_IMAGE_READ_BYTES, ImageBlobRecorder, clamp_max_image_bytes,
+        has_image_extension, sniff_raster_image_mime,
+    },
+    notebook::{is_notebook_path, notebook_to_editable_text},
+    read_selector::{
+        ParsedReadSelector, ResolvedReadSelector, format_conflicts_view, parse_selector,
+        scan_conflict_blocks, split_path_and_selector, split_uri_and_selector,
+    },
+    read_uri::{
+        InternalUriReadOptions, build_image_tool_output, execute_internal_uri_read,
+        find_suffix_match_candidates, truncate_utf8_to_max_bytes,
+    },
+    resolve_root_handle,
+    uri_resolver::{
+        InternalUriResolver, ParsedInternalUri, UriClassification, classify_uri_prefix,
+    },
     workspace_read,
 };
 
@@ -38,7 +70,8 @@ pub const MAX_HASHLINE_FILE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadFileInput {
-    root_handle: String,
+    #[serde(default)]
+    root_handle: Option<String>,
     path: String,
     #[serde(default)]
     max_bytes: Option<u64>,
@@ -56,21 +89,42 @@ struct ReadFileInput {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReadFileTool;
 
-/// Configurable read-only brokered file reading tool (`read_file`) supporting optional
-/// hashline output (`[PATH#TAG]\n1:LINE...`) and a host read observer callback.
-#[derive(Clone, Default)]
+/// Configurable read-only brokered file reading tool (`read_file`) supporting hashline output
+/// (`[PATH#TAG]\n1:LINE...`), host read observer callbacks, pluggable [`InternalUriResolver`]
+/// dispatch, multimodal image blob persistence, and fuzzy suffix fallback.
+#[derive(Clone)]
 pub struct ObservableReadFileTool {
     default_hashline: bool,
     observer: Option<ReadFileObserver>,
+    uri_resolver: Option<Arc<dyn InternalUriResolver>>,
+    image_blob_recorder: Option<ImageBlobRecorder>,
+    max_image_bytes: usize,
+    fuzzy_suffix_fallback: bool,
+    confined_roots: BTreeMap<ResourceHandleId, Arc<SafeDir>>,
+}
+
+impl Default for ObservableReadFileTool {
+    fn default() -> Self {
+        Self {
+            default_hashline: false,
+            observer: None,
+            uri_resolver: None,
+            image_blob_recorder: None,
+            max_image_bytes: DEFAULT_MAX_IMAGE_READ_BYTES,
+            fuzzy_suffix_fallback: true,
+            confined_roots: BTreeMap::new(),
+        }
+    }
 }
 
 impl ObservableReadFileTool {
+    /// Create an [`ObservableReadFileTool`] with default settings.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Enable or disable hashline `[PATH#TAG]\nN:LINE` formatting when callers omit `hashline`.
-    pub fn with_default_hashline(mut self, enabled: bool) -> Self {
+    pub const fn with_default_hashline(mut self, enabled: bool) -> Self {
         self.default_hashline = enabled;
         self
     }
@@ -80,6 +134,50 @@ impl ObservableReadFileTool {
         self.observer = Some(observer);
         self
     }
+
+    /// Attach a pluggable [`InternalUriResolver`] for `help://`, `skill://`, `local://`,
+    /// `spill://`, `mcp://`, `proc://`, `rule://`, and `memory://` dispatch.
+    pub fn with_uri_resolver(mut self, resolver: Arc<dyn InternalUriResolver>) -> Self {
+        self.uri_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach an [`ImageBlobRecorder`] notified with `(blob_ref, media_type, bytes)` whenever
+    /// `read_file` returns a multimodal [`ContentBlock::ImageRef`].
+    pub fn with_image_blob_recorder(mut self, recorder: ImageBlobRecorder) -> Self {
+        self.image_blob_recorder = Some(recorder);
+        self
+    }
+
+    /// Configure the maximum byte size accepted for raster images (clamped to
+    /// `1..=oms_provider_support::media::MAX_INLINE_IMAGE_BYTES`).
+    pub const fn with_max_image_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_image_bytes = clamp_max_image_bytes(max_bytes);
+        self
+    }
+
+    /// Enable or disable fuzzy suffix-match lookup on `NotFound` (default: `true`).
+    pub const fn with_fuzzy_suffix_fallback(mut self, enabled: bool) -> Self {
+        self.fuzzy_suffix_fallback = enabled;
+        self
+    }
+
+    /// Register a confined [`SafeDir`] for suffix lookup fallback when `HostCapProxy::fs_glob`
+    /// is not implemented by the active broker.
+    pub fn with_confined_root(mut self, root_handle: ResourceHandleId, dir: Arc<SafeDir>) -> Self {
+        self.confined_roots.insert(root_handle, dir);
+        self
+    }
+}
+
+struct ReadExecutionConfig<'cfg> {
+    default_hashline: bool,
+    observer: Option<&'cfg ReadFileObserver>,
+    uri_resolver: Option<&'cfg Arc<dyn InternalUriResolver>>,
+    image_blob_recorder: Option<&'cfg ImageBlobRecorder>,
+    max_image_bytes: usize,
+    fuzzy_suffix_fallback: bool,
+    confined_roots: Option<&'cfg BTreeMap<ResourceHandleId, Arc<SafeDir>>>,
 }
 
 #[expect(
@@ -88,9 +186,9 @@ impl ObservableReadFileTool {
 )]
 fn read_file_descriptor(default_hashline: bool) -> ToolDescriptor {
     let description = if default_hashline {
-        "Read a bounded file relative to an authorized root handle via the OMS Host Capability Broker. Defaults to hashline format (`[PATH#TAG]\\n1:LINE...`) ready for the `edit` tool; pass `hashline: false` for raw text."
+        "Read a bounded file or internal URI (`help://`, `skill://`, `local://`, `spill://`, `mcp://`, `proc://`, `rule://`, `memory://`) via the OMS Host Capability Broker. Supports inline selectors (`path.rs:10-50`, `path.rs:-20`, `path.rs:10-20,40-50`, `path.rs:conflicts`, `path.rs:raw`), `.ipynb` editable cell views, and multimodal raster images. Defaults to hashline format (`[PATH#TAG]\\n1:LINE...`); pass `hashline: false` or `:raw` for raw text."
     } else {
-        "Read a bounded file relative to an authorized root handle via the OMS Host Capability Broker. Pass `hashline: true` for `[PATH#TAG]\\n1:LINE...` numbered output."
+        "Read a bounded file or internal URI (`help://`, `skill://`, `local://`, `spill://`, `mcp://`, `proc://`, `rule://`, `memory://`) via the OMS Host Capability Broker. Supports inline selectors (`path.rs:10-50`, `path.rs:-20`, `path.rs:10-20,40-50`, `path.rs:conflicts`, `path.rs:raw`), `.ipynb` editable cell views, and multimodal raster images. Pass `hashline: true` for `[PATH#TAG]\\n1:LINE...` numbered output."
     };
     ToolDescriptor {
         tool_id: "read_file".to_owned(),
@@ -102,12 +200,12 @@ fn read_file_descriptor(default_hashline: bool) -> ToolDescriptor {
                 "root_handle": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Opaque host-authorized root directory handle."
+                    "description": "Opaque host-authorized root directory handle (defaults to \"workspace\" when omitted)."
                 },
                 "path": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Relative slash-separated file path beneath root_handle (no leading '/', no '..', no backslashes)."
+                    "description": "Relative slash-separated file path beneath root_handle (with optional inline selector such as `:10-50`, `:-20`, `:10-20,40-50`, `:conflicts`, or `:raw`), or an internal URI (`help://`, `skill://`, `local://`, `spill://`, `mcp://`, `proc://`, `rule://`, `memory://`)."
                 },
                 "max_bytes": {
                     "type": "integer",
@@ -135,7 +233,7 @@ fn read_file_descriptor(default_hashline: bool) -> ToolDescriptor {
                     "description": "Optional maximum number of lines to display when returning hashline output."
                 }
             },
-            "required": ["root_handle", "path"]
+            "required": ["path"]
         }),
         scheduling_class: SchedulingClass::Read,
         conflict_footprint: Some(workspace_read()),
@@ -159,8 +257,7 @@ fn read_file_descriptor(default_hashline: bool) -> ToolDescriptor {
 async fn execute_read_file(
     invocation: ToolInvocation,
     ctx: ToolExecutionContext,
-    default_hashline: bool,
-    observer: Option<&ReadFileObserver>,
+    cfg: ReadExecutionConfig<'_>,
 ) -> Result<ToolOutput, SdkError> {
     if ctx.cancel.is_cancelled() {
         return Err(SdkError::Cancelled(
@@ -184,14 +281,6 @@ async fn execute_read_file(
         ));
     }
 
-    let root_handle = ResourceHandleId::new(input.root_handle)?;
-    let relative_path = RelativeResourcePath::parse(&input.path)?;
-    if relative_path.is_root() {
-        return Err(SdkError::InvalidArgument(
-            "read_file requires a non-empty relative file path".into(),
-        ));
-    }
-
     let max_bytes: u32 = match input.max_bytes {
         None => DEFAULT_MAX_READ_BYTES,
         Some(0) => {
@@ -204,16 +293,58 @@ async fn execute_read_file(
         }
     };
     let offset = input.offset.unwrap_or(0);
-    if input.hashline == Some(true) && offset > 0 {
+    let max_len = max_bytes as usize;
+
+    // 1. Internal URI dispatch (`help://`, `skill://`, `local://`, `spill://`, `mcp://`, `proc://`,
+    //    `rule://`, `memory://`) with fail-closed default when unregistered.
+    match classify_uri_prefix(&input.path) {
+        UriClassification::UnsupportedScheme { scheme } => {
+            return Err(SdkError::InvalidArgument(format!(
+                "unsupported URI scheme `{scheme}://` in read_file path"
+            )));
+        }
+        UriClassification::Internal {
+            scheme,
+            body_offset,
+        } => {
+            let (base_uri, sel_str) = split_uri_and_selector(&input.path, body_offset);
+            let selector = parse_selector(sel_str)?;
+            validate_selector_combinations(&selector, &input, offset)?;
+            let target = base_uri.get(body_offset..).unwrap_or("");
+            let parsed_uri = ParsedInternalUri::new(scheme, target)?;
+            let wants_hashline = compute_wants_hashline(&selector, &input, cfg.default_hashline);
+            return execute_internal_uri_read(
+                parsed_uri,
+                selector,
+                InternalUriReadOptions {
+                    uri_resolver: cfg.uri_resolver,
+                    wants_hashline,
+                    offset_line: input.offset_line,
+                    limit_lines: input.limit_lines,
+                    max_len,
+                },
+                &invocation,
+                &ctx,
+            )
+            .await;
+        }
+        UriClassification::FilesystemPath => {}
+    }
+
+    // 2. Filesystem path + inline selector parsing.
+    let root_handle = resolve_root_handle(input.root_handle.clone())?;
+    let (base_path_str, sel_str) = split_path_and_selector(&input.path);
+    let selector = parse_selector(sel_str)?;
+    validate_selector_combinations(&selector, &input, offset)?;
+
+    let mut relative_path = RelativeResourcePath::parse(base_path_str)?;
+    if relative_path.is_root() {
         return Err(SdkError::InvalidArgument(
-            "read_file cannot combine byte offset > 0 with hashline: true; use offset_line/limit_lines instead"
-                .into(),
+            "read_file requires a non-empty relative file path".into(),
         ));
     }
-    let wants_hashline = input
-        .hashline
-        .unwrap_or(default_hashline || input.offset_line.is_some() || input.limit_lines.is_some());
 
+    let wants_hashline = compute_wants_hashline(&selector, &input, cfg.default_hashline);
     let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
 
     ctx.progress
@@ -233,63 +364,142 @@ async fn execute_read_file(
         ));
     }
 
-    // Hashline output needs the tag of the whole file.
-    let needs_whole_file = wants_hashline && offset == 0;
-    let must_be_hashline =
-        input.hashline == Some(true) || input.offset_line.is_some() || input.limit_lines.is_some();
-    let max_len = max_bytes as usize;
+    let is_notebook_candidate =
+        is_notebook_path(relative_path.as_str()) && offset == 0 && !selector.is_raw();
+    let is_image_candidate = has_image_extension(relative_path.as_str())
+        && offset == 0
+        && !selector.is_raw()
+        && input.hashline != Some(true)
+        && input.offset_line.is_none()
+        && input.limit_lines.is_none()
+        && matches!(selector, ParsedReadSelector::None);
 
-    let mut raw_bytes = Vec::new();
-    let mut truncated;
-    let total_size;
-    loop {
-        let chunk_cap = if needs_whole_file {
-            let remaining = MAX_HASHLINE_FILE_BYTES.saturating_sub(raw_bytes.len());
-            u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
-                .unwrap_or(MAX_READ_BYTES_CAP)
-        } else {
-            max_bytes
-        };
-        let resp = ctx
-            .host_caps
-            .fs_read(HostFsReadRequest {
-                root_handle: root_handle.clone(),
-                relative_path: relative_path.clone(),
-                offset: offset.saturating_add(raw_bytes.len() as u64),
-                max_bytes: chunk_cap,
-                lease_epoch,
-                policy_epoch,
-                capability_epoch,
-            })
+    let needs_whole_file =
+        (wants_hashline || !matches!(selector, ParsedReadSelector::None) || is_notebook_candidate)
+            && offset == 0;
+    let must_have_whole_file = input.hashline == Some(true)
+        || input.offset_line.is_some()
+        || input.limit_lines.is_some()
+        || !matches!(selector, ParsedReadSelector::None | ParsedReadSelector::Raw);
+
+    let read_cap_limit = if is_image_candidate {
+        cfg.max_image_bytes
+    } else if needs_whole_file {
+        MAX_HASHLINE_FILE_BYTES
+    } else {
+        max_len
+    };
+
+    // Attempt brokered read; on `NotFound`, try unique fuzzy suffix fallback if enabled.
+    let mut suffix_resolution: Option<(String, String)> = None;
+    let read_result = read_file_chunks(
+        &ctx,
+        &root_handle,
+        &relative_path,
+        offset,
+        max_bytes,
+        needs_whole_file || is_image_candidate,
+        must_have_whole_file,
+        is_image_candidate,
+        read_cap_limit,
+        (lease_epoch, policy_epoch, capability_epoch),
+    )
+    .await;
+
+    let (raw_bytes, mut truncated, total_size) = match read_result {
+        Ok(loaded) => loaded,
+        Err(SdkError::NotFound(orig_msg)) if cfg.fuzzy_suffix_fallback => {
+            let candidates = find_suffix_match_candidates(
+                &ctx,
+                &root_handle,
+                &relative_path,
+                cfg.confined_roots,
+                (lease_epoch, policy_epoch, capability_epoch),
+            )
             .await?;
-        let is_empty_chunk = resp.content.is_empty();
-        raw_bytes.extend_from_slice(&resp.content);
+            match candidates.as_slice() {
+                [unique] => {
+                    let resolved = RelativeResourcePath::parse(unique)?;
+                    suffix_resolution = Some((
+                        relative_path.as_str().to_owned(),
+                        resolved.as_str().to_owned(),
+                    ));
+                    relative_path = resolved;
 
-        if !needs_whole_file {
-            truncated = !resp.eof;
-            total_size = resp.total_size;
-            break;
-        }
-        let exceeds_limit = usize::try_from(resp.total_size)
-            .map_or(true, |total| total > MAX_HASHLINE_FILE_BYTES)
-            || raw_bytes.len() > MAX_HASHLINE_FILE_BYTES;
-        if exceeds_limit {
-            if must_be_hashline {
-                return Err(SdkError::InvalidArgument(format!(
-                    "file `{}` ({} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
-                    relative_path.as_str(),
-                    resp.total_size
-                )));
+                    let retry_is_notebook = is_notebook_path(relative_path.as_str())
+                        && offset == 0
+                        && !selector.is_raw();
+                    let retry_is_image = has_image_extension(relative_path.as_str())
+                        && offset == 0
+                        && !selector.is_raw()
+                        && input.hashline != Some(true)
+                        && input.offset_line.is_none()
+                        && input.limit_lines.is_none()
+                        && matches!(selector, ParsedReadSelector::None);
+                    let retry_whole = (wants_hashline
+                        || !matches!(selector, ParsedReadSelector::None)
+                        || retry_is_notebook)
+                        && offset == 0;
+                    let retry_limit = if retry_is_image {
+                        cfg.max_image_bytes
+                    } else if retry_whole {
+                        MAX_HASHLINE_FILE_BYTES
+                    } else {
+                        max_len
+                    };
+                    read_file_chunks(
+                        &ctx,
+                        &root_handle,
+                        &relative_path,
+                        offset,
+                        max_bytes,
+                        retry_whole || retry_is_image,
+                        must_have_whole_file,
+                        retry_is_image,
+                        retry_limit,
+                        (lease_epoch, policy_epoch, capability_epoch),
+                    )
+                    .await?
+                }
+                many if many.len() > 1 => {
+                    return Err(SdkError::NotFound(format!(
+                        "file `{}` not found; did you mean one of: {}?",
+                        relative_path.as_str(),
+                        many.join(", ")
+                    )));
+                }
+                _ => return Err(SdkError::NotFound(orig_msg)),
             }
-            raw_bytes.truncate(max_len);
         }
-        if exceeds_limit || resp.eof || is_empty_chunk {
-            truncated = (raw_bytes.len() as u64) < resp.total_size;
-            total_size = resp.total_size;
-            break;
+        Err(err) => return Err(err),
+    };
+
+    // 3. Multimodal raster image handling (`ContentBlock::ImageRef`).
+    let can_emit_image = offset == 0
+        && !truncated
+        && !selector.is_raw()
+        && input.hashline != Some(true)
+        && input.offset_line.is_none()
+        && input.limit_lines.is_none()
+        && matches!(selector, ParsedReadSelector::None)
+        && raw_bytes.len() <= cfg.max_image_bytes;
+
+    if can_emit_image {
+        if let Some(mime) = sniff_raster_image_mime(&raw_bytes) {
+            return build_image_tool_output(
+                &relative_path,
+                mime,
+                &raw_bytes,
+                total_size,
+                suffix_resolution.as_ref(),
+                cfg.image_blob_recorder,
+                &ctx,
+            )
+            .await;
         }
     }
 
+    // 4. UTF-8 decode or binary base64 fallback.
     let mut bytes_read = raw_bytes.len() as u64;
     let (raw_text, encoding) = match decode_utf8(raw_bytes, truncated) {
         Ok(text) => {
@@ -318,35 +528,127 @@ async fn execute_read_file(
     let full_utf8 = encoding == "utf-8" && offset == 0 && !truncated;
     let mut file_hash_opt: Option<String> = None;
     let mut format_label = "raw";
+    let mut notebook_meta: Option<(usize, Option<String>)> = None;
+    let mut notebook_parse_error: Option<String> = None;
+    let mut conflict_blocks_json: Option<Vec<serde_json::Value>> = None;
 
     let text = if full_utf8 {
-        let lf_text = normalize_lf_no_bom(&raw_text);
+        let (effective_raw, projected_notebook) =
+            if is_notebook_path(relative_path.as_str()) && !selector.is_raw() {
+                match notebook_to_editable_text(&raw_text, relative_path.as_str()) {
+                    Ok(projection) => {
+                        notebook_meta = Some((projection.cell_count, projection.language));
+                        (projection.text, true)
+                    }
+                    Err(err) => {
+                        notebook_parse_error = Some(err.to_string());
+                        (raw_text, false)
+                    }
+                }
+            } else {
+                (raw_text, false)
+            };
+
+        let lf_text = normalize_lf_no_bom(&effective_raw);
         let tag = compute_hashline_tag(&lf_text);
         file_hash_opt = Some(tag.clone());
-        if wants_hashline {
-            format_label = "hashline";
-            let window = format_hashline_window(
-                relative_path.as_str(),
-                &tag,
-                &lf_text,
-                input.offset_line,
-                input.limit_lines,
-                max_len,
-            );
-            truncated = window.is_cut;
-            if let Some(obs) = observer {
-                obs(
-                    relative_path.as_str(),
-                    &lf_text,
-                    window.displayed.as_deref(),
+        let total_lines = u32::try_from(lf_text.lines().count()).unwrap_or(u32::MAX);
+        let resolved_selector = selector.resolve_tail(total_lines);
+
+        match resolved_selector {
+            ResolvedReadSelector::Conflicts => {
+                format_label = "conflicts";
+                let blocks = scan_conflict_blocks(&lf_text);
+                conflict_blocks_json = Some(
+                    blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, block)| {
+                            serde_json::json!({
+                                "index": idx.saturating_add(1),
+                                "start_line": block.start_line,
+                                "separator_line": block.separator_line,
+                                "end_line": block.end_line,
+                                "ours_label": block.ours_label,
+                                "theirs_label": block.theirs_label,
+                            })
+                        })
+                        .collect(),
                 );
+                let (rendered, displayed, cut) =
+                    format_conflicts_view(relative_path.as_str(), &tag, &lf_text, &blocks, max_len);
+                truncated = cut;
+                if let Some(obs) = cfg.observer {
+                    obs(relative_path.as_str(), &lf_text, Some(&displayed));
+                }
+                rendered
             }
-            window.text
-        } else {
-            if let Some(obs) = observer {
-                obs(relative_path.as_str(), &lf_text, None);
+            ResolvedReadSelector::Lines { ranges, raw } => {
+                if raw || !wants_hashline {
+                    format_label = "raw";
+                    let (rendered, displayed, cut) = format_raw_ranges(&lf_text, &ranges, max_len);
+                    truncated = cut;
+                    if let Some(obs) = cfg.observer {
+                        obs(relative_path.as_str(), &lf_text, Some(&displayed));
+                    }
+                    rendered
+                } else {
+                    format_label = "hashline";
+                    let window = format_hashline_ranges(
+                        relative_path.as_str(),
+                        &tag,
+                        &lf_text,
+                        &ranges,
+                        max_len,
+                    );
+                    truncated = window.is_cut;
+                    if let Some(obs) = cfg.observer {
+                        obs(
+                            relative_path.as_str(),
+                            &lf_text,
+                            window.displayed.as_deref(),
+                        );
+                    }
+                    window.text
+                }
             }
-            raw_text
+            ResolvedReadSelector::Raw => {
+                format_label = "raw";
+                if let Some(obs) = cfg.observer {
+                    obs(relative_path.as_str(), &lf_text, None);
+                }
+                truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated)
+            }
+            ResolvedReadSelector::None => {
+                if wants_hashline {
+                    format_label = "hashline";
+                    let window = format_hashline_window(
+                        relative_path.as_str(),
+                        &tag,
+                        &lf_text,
+                        input.offset_line,
+                        input.limit_lines,
+                        max_len,
+                    );
+                    truncated = window.is_cut;
+                    if let Some(obs) = cfg.observer {
+                        obs(
+                            relative_path.as_str(),
+                            &lf_text,
+                            window.displayed.as_deref(),
+                        );
+                    }
+                    window.text
+                } else {
+                    if projected_notebook {
+                        format_label = "notebook";
+                    }
+                    if let Some(obs) = cfg.observer {
+                        obs(relative_path.as_str(), &lf_text, None);
+                    }
+                    truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated)
+                }
+            }
         }
     } else {
         raw_text
@@ -361,8 +663,47 @@ async fn execute_read_file(
         "offset": offset,
         "format": format_label,
     });
-    if let (Some(tag), Some(map)) = (file_hash_opt, details_json.as_object_mut()) {
-        map.insert("file_hash".to_owned(), serde_json::Value::String(tag));
+
+    if let Some(map) = details_json.as_object_mut() {
+        if let Some(tag) = file_hash_opt {
+            map.insert("file_hash".to_owned(), serde_json::Value::String(tag));
+        }
+        if let Some((from, to)) = suffix_resolution {
+            map.insert(
+                "resolved_path".to_owned(),
+                serde_json::Value::String(to.clone()),
+            );
+            map.insert(
+                "suffix_resolution".to_owned(),
+                serde_json::json!({ "from": from, "to": to }),
+            );
+        }
+        if let Some((cell_count, language)) = notebook_meta {
+            map.insert("notebook".to_owned(), serde_json::Value::Bool(true));
+            map.insert(
+                "cell_count".to_owned(),
+                serde_json::Value::Number(cell_count.into()),
+            );
+            if let Some(lang) = language {
+                map.insert(
+                    "notebook_language".to_owned(),
+                    serde_json::Value::String(lang),
+                );
+            }
+        }
+        if let Some(err_msg) = notebook_parse_error {
+            map.insert(
+                "notebook_parse_error".to_owned(),
+                serde_json::Value::String(err_msg),
+            );
+        }
+        if let Some(conflicts) = conflict_blocks_json {
+            map.insert(
+                "conflict_count".to_owned(),
+                serde_json::Value::Number(conflicts.len().into()),
+            );
+            map.insert("conflicts".to_owned(), serde_json::Value::Array(conflicts));
+        }
     }
 
     Ok(ToolOutput {
@@ -371,6 +712,143 @@ async fn execute_read_file(
         is_error: false,
         artifacts: Vec::new(),
     })
+}
+
+fn validate_selector_combinations(
+    selector: &ParsedReadSelector,
+    input: &ReadFileInput,
+    offset: u64,
+) -> Result<(), SdkError> {
+    if input.hashline == Some(true) && offset > 0 {
+        return Err(SdkError::InvalidArgument(
+            "read_file cannot combine byte offset > 0 with hashline: true; use offset_line/limit_lines instead"
+                .into(),
+        ));
+    }
+    if selector.is_raw() && input.hashline == Some(true) {
+        return Err(SdkError::InvalidArgument(
+            "read_file cannot combine `:raw` selector with `hashline: true`".into(),
+        ));
+    }
+    if !matches!(selector, ParsedReadSelector::None | ParsedReadSelector::Raw) && offset > 0 {
+        return Err(SdkError::InvalidArgument(
+            "read_file cannot combine byte offset > 0 with an inline line or conflicts selector"
+                .into(),
+        ));
+    }
+    if matches!(
+        selector,
+        ParsedReadSelector::Lines { .. }
+            | ParsedReadSelector::Tail { .. }
+            | ParsedReadSelector::Conflicts
+    ) && (input.offset_line.is_some() || input.limit_lines.is_some())
+    {
+        return Err(SdkError::InvalidArgument(
+            "read_file cannot combine an inline line/conflicts selector with explicit offset_line/limit_lines"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn compute_wants_hashline(
+    selector: &ParsedReadSelector,
+    input: &ReadFileInput,
+    default_hashline: bool,
+) -> bool {
+    if selector.is_raw() {
+        return false;
+    }
+    if let Some(explicit) = input.hashline {
+        return explicit;
+    }
+    default_hashline
+        || input.offset_line.is_some()
+        || input.limit_lines.is_some()
+        || matches!(
+            selector,
+            ParsedReadSelector::Lines { .. } | ParsedReadSelector::Tail { .. }
+        )
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal broker chunking helper")]
+async fn read_file_chunks(
+    ctx: &ToolExecutionContext,
+    root_handle: &ResourceHandleId,
+    relative_path: &RelativeResourcePath,
+    offset: u64,
+    max_bytes: u32,
+    read_whole: bool,
+    must_have_whole: bool,
+    is_image_candidate: bool,
+    whole_cap: usize,
+    epochs: (
+        oms_contracts::LeaseEpoch,
+        oms_contracts::PolicyEpoch,
+        oms_contracts::CapabilityEpoch,
+    ),
+) -> Result<(Vec<u8>, bool, u64), SdkError> {
+    let max_len = max_bytes as usize;
+    let mut raw_bytes = Vec::new();
+    let truncated;
+    let total_size;
+
+    loop {
+        let chunk_cap = if read_whole {
+            let remaining = whole_cap.saturating_sub(raw_bytes.len());
+            u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
+                .unwrap_or(MAX_READ_BYTES_CAP)
+        } else {
+            max_bytes
+        };
+        let resp = ctx
+            .host_caps
+            .fs_read(HostFsReadRequest {
+                root_handle: root_handle.clone(),
+                relative_path: relative_path.clone(),
+                offset: offset.saturating_add(raw_bytes.len() as u64),
+                max_bytes: chunk_cap,
+                lease_epoch: epochs.0,
+                policy_epoch: epochs.1,
+                capability_epoch: epochs.2,
+            })
+            .await?;
+        let is_empty_chunk = resp.content.is_empty();
+        raw_bytes.extend_from_slice(&resp.content);
+
+        if !read_whole {
+            truncated = !resp.eof;
+            total_size = resp.total_size;
+            break;
+        }
+        let exceeds_limit = usize::try_from(resp.total_size)
+            .map_or(true, |total| total > whole_cap)
+            || raw_bytes.len() > whole_cap;
+        if exceeds_limit {
+            if is_image_candidate {
+                return Err(SdkError::InvalidArgument(format!(
+                    "image file `{}` ({} bytes) exceeds maximum image read size ({whole_cap} bytes)",
+                    relative_path.as_str(),
+                    resp.total_size
+                )));
+            }
+            if must_have_whole {
+                return Err(SdkError::InvalidArgument(format!(
+                    "file `{}` ({} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
+                    relative_path.as_str(),
+                    resp.total_size
+                )));
+            }
+            raw_bytes.truncate(max_len);
+        }
+        if exceeds_limit || resp.eof || is_empty_chunk {
+            truncated = (raw_bytes.len() as u64) < resp.total_size;
+            total_size = resp.total_size;
+            break;
+        }
+    }
+
+    Ok((raw_bytes, truncated, total_size))
 }
 
 /// The text of `bytes`, or the bytes if they are not UTF-8.
@@ -400,7 +878,20 @@ impl Tool for ReadFileTool {
         invocation: ToolInvocation,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        execute_read_file(invocation, ctx, false, None).await
+        execute_read_file(
+            invocation,
+            ctx,
+            ReadExecutionConfig {
+                default_hashline: false,
+                observer: None,
+                uri_resolver: None,
+                image_blob_recorder: None,
+                max_image_bytes: DEFAULT_MAX_IMAGE_READ_BYTES,
+                fuzzy_suffix_fallback: true,
+                confined_roots: None,
+            },
+        )
+        .await
     }
 }
 
@@ -418,8 +909,15 @@ impl Tool for ObservableReadFileTool {
         execute_read_file(
             invocation,
             ctx,
-            self.default_hashline,
-            self.observer.as_ref(),
+            ReadExecutionConfig {
+                default_hashline: self.default_hashline,
+                observer: self.observer.as_ref(),
+                uri_resolver: self.uri_resolver.as_ref(),
+                image_blob_recorder: self.image_blob_recorder.as_ref(),
+                max_image_bytes: self.max_image_bytes,
+                fuzzy_suffix_fallback: self.fuzzy_suffix_fallback,
+                confined_roots: Some(&self.confined_roots),
+            },
         )
         .await
     }

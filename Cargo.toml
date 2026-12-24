@@ -5,20 +5,22 @@ edition = "2021"
 rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/Oh-My-Soup/oms-tool-files"
-description = "Read-only workspace file tools for OMS"
+description = "Brokered workspace file tools (read, list, write, grep, glob) for OMS"
 
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
-oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 semver = "1"
 tokio = { version = "1", features = [
     "io-std",
