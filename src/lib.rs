@@ -1,37 +1,69 @@
-//! `oms-tool-files` — Confined read-only RPC filesystem tool (`read_file`, `list_dir`)
-//! for OMS v2 (RFC-0001 v5, Phase 1C, Scenarios 7 & 9).
+//! `oms-tool-files`: Confined brokered read-only workspace filesystem tools (`read_file`,
+//! `list_dir`, `grep`, `glob`) for OMS v2 (RFC-0001 v5).
 //!
 //! # Security Architecture
 //! - `#![forbid(unsafe_code)]`
-//! - Never opens workspace files directly: all filesystem access goes strictly through
-//!   [`oms_sdk::HostCapProxy`] mid-invocation `HostCall` callbacks (`fs_read` / `fs_list`).
-//! - Lexically validates every relative path via [`oms_contracts::RelativeResourcePath::parse`]
-//!   and forwards fencing epochs (`lease_epoch`, `policy_epoch`, `capability_epoch`) from
-//!   the invocation's [`oms_contracts::AuthorizationBinding`] to the host capability broker.
+//! - Never opens workspace files via ambient `std::fs`: all filesystem access goes strictly
+//!   through [`oms_sdk::HostCapProxy`] broker callbacks (`fs_read`, `fs_list`, `fs_stat`,
+//!   `fs_glob`, `fs_grep`).
+//! - Lexically validates every relative path via [`oms_contracts::RelativeResourcePath::parse`],
+//!   checks `granted_capabilities` fail-closed (`CS-34`), and forwards fencing epochs
+//!   (`lease_epoch`, `policy_epoch`, `capability_epoch`) from the invocation's
+//!   [`oms_contracts::AuthorizationBinding`] to the host capability broker.
 //! - Designed to run under `oms-confinement` with zero direct filesystem visibility
 //!   (`read_only_paths = []`, `allow_network = false`, `allow_subprocess = false`).
 
 #![forbid(unsafe_code)]
 
+mod glob;
+mod glob_filter;
+mod granted_read;
+mod grep;
+mod grep_scan;
 mod hashline;
+mod image_read;
 mod list_dir;
+mod notebook;
 mod read_file;
+mod read_selector;
+mod read_uri;
 #[cfg(test)]
 mod tests;
+mod uri_resolver;
 
 use std::sync::Arc;
 
-pub use hashline::compute_hashline_tag;
-pub use list_dir::{DEFAULT_MAX_LIST_ENTRIES, ListDirTool, MAX_LIST_ENTRIES_CAP};
-use oms_contracts::{
-    CapabilityEpoch, ConflictFootprint, ContractSlot, LeaseEpoch, PolicyEpoch, ResourceHandleId,
-    ToolInvocation, TrustClass,
+pub use glob::{DEFAULT_GLOB_MAX_RESULTS, GlobFileType, GlobTool, MAX_GLOB_RESULTS_CAP};
+pub use glob_filter::{GlobFilterSet, MAX_GLOB_PATTERN_BYTES, MAX_GLOB_PATTERNS_COUNT};
+pub use grep::{
+    DEFAULT_GREP_LIMIT, DEFAULT_MULTI_FILE_MATCH_CAP, DEFAULT_SINGLE_FILE_MATCH_CAP,
+    GrepFileSnapshot, GrepProvenanceRecord, GrepProvenanceRecorder, GrepTool,
+    MAX_GREP_CONTEXT_LINES, MAX_GREP_FILE_BYTES, MAX_GREP_LIMIT_CAP, MAX_GREP_LINE_BYTES,
+    MAX_GREP_OUTPUT_BYTES, MAX_GREP_TOTAL_FILE_TEXT_BYTES, MAX_PER_FILE_MATCH_CAP,
 };
-use oms_sdk::{RpcToolServer, default_handshake_info};
+pub use hashline::{compute_hashline_tag, compute_line_hash_tag, format_hashline_line};
+pub use image_read::{
+    DEFAULT_MAX_IMAGE_READ_BYTES, ImageBlobRecorder, ImageDimensions, sniff_image_dimensions,
+    sniff_raster_image_mime,
+};
+pub use list_dir::{DEFAULT_MAX_LIST_ENTRIES, ListDirTool, MAX_LIST_ENTRIES_CAP};
+pub use notebook::{
+    NotebookCellType, NotebookError, NotebookProjection, is_notebook_path, notebook_to_cell_view,
+};
+use oms_contracts::{ConflictFootprint, ContractSlot, ResourceHandleId, TrustClass};
+use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use read_file::{
     DEFAULT_MAX_READ_BYTES, MAX_HASHLINE_FILE_BYTES, MAX_READ_BYTES_CAP, ObservableReadFileTool,
     ReadFileObserver, ReadFileTool,
+};
+pub use read_selector::{
+    ConflictBlock, LineRange, ParsedReadSelector, ResolvedReadSelector, parse_line_ranges,
+    parse_selector, scan_conflict_blocks, split_path_and_selector,
+};
+pub use uri_resolver::{
+    InternalUriRegistry, InternalUriResolver, InternalUriScheme, ParsedInternalUri,
+    ResolvedInternalContent, ResolvedInternalResource,
 };
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
@@ -45,6 +77,9 @@ pub const MODULE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default placeholder root handle advertised in static tool descriptors and manifest.
 pub const DEFAULT_ROOT_HANDLE: &str = "workspace-root";
+
+/// Default root handle applied when tool callers omit `root_handle` at invocation time.
+pub const IMPLICIT_WORKSPACE_ROOT_HANDLE: &str = "workspace";
 
 /// Embedded `oms-module.toml` manifest for this tool module.
 pub fn module_manifest_toml() -> &'static str {
@@ -62,7 +97,8 @@ pub fn handshake_info(limits: &WireLimits) -> HandshakeInfo {
     )
 }
 
-/// Build a ready-to-serve [`RpcToolServer`] hosting `read_file` and `list_dir`.
+/// Build a ready-to-serve [`RpcToolServer`] hosting the confined read-only RPC tools
+/// (`read_file` and `list_dir`).
 pub fn build_rpc_server() -> RpcToolServer {
     let limits = WireLimits::default();
     RpcToolServer::new(handshake_info(&limits))
@@ -71,7 +107,26 @@ pub fn build_rpc_server() -> RpcToolServer {
         .with_tool(Arc::new(ListDirTool))
 }
 
-/// Both tools read the workspace, so a later call of the batch that writes to it waits for them.
+/// Resolve an optional caller-supplied `root_handle`, defaulting to
+/// [`IMPLICIT_WORKSPACE_ROOT_HANDLE`] (`"workspace"`) when omitted.
+pub(crate) fn resolve_root_handle(raw: Option<String>) -> Result<ResourceHandleId, SdkError> {
+    let handle = raw.unwrap_or_else(|| IMPLICIT_WORKSPACE_ROOT_HANDLE.to_owned());
+    Ok(ResourceHandleId::new(handle)?)
+}
+
+/// Format a user-visible note when the capability broker skipped unreadable or restricted entries.
+pub(crate) fn format_skipped_entries_note(skipped_entries: u64) -> String {
+    let noun = if skipped_entries == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
+    format!(
+        "[Note: {skipped_entries} workspace {noun} could not be read or were skipped by the broker]"
+    )
+}
+
+/// Read tools read the workspace, so a later mutating call in the batch waits for them.
 #[expect(
     clippy::expect_used,
     reason = "DEFAULT_ROOT_HANDLE is a constant valid handle id"
@@ -82,22 +137,5 @@ fn workspace_read() -> ConflictFootprint {
             ResourceHandleId::new(DEFAULT_ROOT_HANDLE).expect("static root handle must be valid"),
         ],
         ..ConflictFootprint::default()
-    }
-}
-
-fn extract_fencing_epochs(
-    invocation: &ToolInvocation,
-) -> (LeaseEpoch, PolicyEpoch, CapabilityEpoch) {
-    match &invocation.binding {
-        Some(binding) => (
-            binding.lease_epoch,
-            binding.policy_epoch,
-            binding.capability_epoch,
-        ),
-        None => (
-            LeaseEpoch::initial(),
-            PolicyEpoch::initial(),
-            CapabilityEpoch::initial(),
-        ),
     }
 }

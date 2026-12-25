@@ -1,6 +1,8 @@
-//! Hashline output of `read_file`: the content tag of a file and its numbered lines.
+//! Hashline formatting shared across `read_file` and `grep`.
 
 use std::fmt::Write as _;
+
+use crate::read_selector::LineRange;
 
 pub(super) fn normalize_lf_no_bom(raw: &str) -> String {
     let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
@@ -176,6 +178,33 @@ pub fn compute_hashline_tag(lf_text: &str) -> String {
     format!("{:04X}", hasher.digest() & 0xffff)
 }
 
+/// Compute the 4-hex lowercase XXH32 per-line anchor tag used in `N:xxxx|...` hashline rows.
+pub fn compute_line_hash_tag(line: &str) -> String {
+    compute_hashline_tag(line).to_ascii_lowercase()
+}
+
+/// Format a single 1-based line in `N:xxxx|...` hashline format.
+pub fn format_hashline_line(line_number: u64, line: &str) -> String {
+    let hash_tag = compute_line_hash_tag(line);
+    format!("{line_number}:{hash_tag}|{line}")
+}
+
+/// Format the `[PATH#TAG]` file header, quoting paths that contain whitespace or delimiter characters.
+pub(super) fn format_hashline_header(path: &str, tag: &str) -> String {
+    if path
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch == '#' || ch == ']' || ch == '"')
+    {
+        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("[\"{escaped}\"#{tag}]")
+    } else {
+        format!("[{path}#{tag}]")
+    }
+}
+
+/// Stands for lines that were not asked for.
+const GAP_MARKER: &str = "\n…";
+
 /// Numbered lines of a file under its `[PATH#TAG]` header.
 pub(super) struct HashlineWindow {
     pub(super) text: String,
@@ -198,17 +227,26 @@ pub(super) fn format_hashline_window(
     limit_lines: Option<u32>,
     max_bytes: usize,
 ) -> HashlineWindow {
-    let header = if path
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch == '#' || ch == ']' || ch == '"')
-    {
-        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("[\"{escaped}\"#{tag}]")
-    } else {
-        format!("[{path}#{tag}]")
+    let start_line = offset_line.unwrap_or(1).max(1);
+    let end_line = limit_lines.map(|limit| start_line.saturating_add(limit.saturating_sub(1)));
+    let range = LineRange {
+        start_line,
+        end_line,
     };
+    format_hashline_ranges(path, tag, lf_text, &[range], max_bytes)
+}
 
-    if lf_text.is_empty() {
+/// Format one or more sorted, merged 1-based [`LineRange`] selections in hashline format within
+/// `max_bytes`.
+pub(super) fn format_hashline_ranges(
+    path: &str,
+    tag: &str,
+    lf_text: &str,
+    ranges: &[LineRange],
+    max_bytes: usize,
+) -> HashlineWindow {
+    let header = format_hashline_header(path, tag);
+    if lf_text.is_empty() || ranges.is_empty() {
         return HashlineWindow {
             text: header,
             displayed: Some(Vec::new()),
@@ -216,51 +254,123 @@ pub(super) fn format_hashline_window(
         };
     }
 
-    let total = lf_text.lines().count();
-    let start_idx = offset_line.unwrap_or(1).saturating_sub(1) as usize;
-    let end_idx = match limit_lines {
-        Some(limit) => start_idx.saturating_add(limit as usize).min(total),
-        None => total,
-    };
-
+    let lines: Vec<&str> = lf_text.lines().collect();
+    let total = lines.len();
     let mut out = header;
     let mut shown = Vec::new();
     let mut left = max_bytes;
     let mut is_cut = false;
-    if start_idx > 0 && start_idx < total {
-        out.push_str("\n…");
-    }
-    for (idx, line) in lf_text
-        .lines()
-        .enumerate()
-        .skip(start_idx)
-        .take(end_idx.saturating_sub(start_idx))
-    {
-        let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
-        let row_start = out.len();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "writing into a String is infallible"
-        )]
-        let _ = write!(out, "\n{line_no}:{line}");
-        let row_len = out.len().saturating_sub(row_start);
-        let Some(rest) = left.checked_sub(row_len) else {
-            out.truncate(row_start);
-            push_cut_notice(&mut out, line_no, row_len, shown.is_empty());
-            is_cut = true;
-            break;
+    let mut last_emitted: Option<usize> = None;
+
+    'outer: for range in ranges {
+        let start_idx = range.start_line.saturating_sub(1) as usize;
+        if start_idx >= total {
+            continue;
+        }
+        let end_idx = match range.end_line {
+            Some(end) => (end as usize).min(total),
+            None => total,
         };
-        left = rest;
-        shown.push(line_no);
+        if start_idx >= end_idx {
+            continue;
+        }
+
+        let need_gap = match last_emitted {
+            None => start_idx > 0,
+            Some(prev) => start_idx > prev.saturating_add(1),
+        };
+        if need_gap {
+            out.push_str(GAP_MARKER);
+        }
+
+        // There can be one gap per range, so only the first is a note that comes on top.
+        if need_gap && last_emitted.is_some() {
+            left = left.saturating_sub(GAP_MARKER.len());
+        }
+
+        for idx in start_idx..end_idx {
+            let Some(&line) = lines.get(idx) else {
+                break;
+            };
+            let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+            let row_start = out.len();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "writing into a String is infallible"
+            )]
+            let _ = write!(out, "\n{line_no}:{line}");
+            let row_len = out.len().saturating_sub(row_start);
+            let Some(rest) = left.checked_sub(row_len) else {
+                out.truncate(row_start);
+                push_cut_notice(&mut out, line_no, row_len, shown.is_empty());
+                is_cut = true;
+                break 'outer;
+            };
+            left = rest;
+            shown.push(line_no);
+            last_emitted = Some(idx);
+        }
     }
-    if end_idx < total && !is_cut {
-        out.push_str("\n…");
+
+    if !is_cut && last_emitted.is_some_and(|last| last.saturating_add(1) < total) {
+        out.push_str(GAP_MARKER);
     }
+
     HashlineWindow {
         text: out,
         displayed: (shown.len() < total).then_some(shown),
         is_cut,
     }
+}
+
+/// Format one or more sorted, merged 1-based [`LineRange`] selections as raw text within
+/// `max_bytes`. Returns `(text, displayed_lines, truncated)`.
+pub(super) fn format_raw_ranges(
+    lf_text: &str,
+    ranges: &[LineRange],
+    max_bytes: usize,
+) -> (String, Vec<u32>, bool) {
+    if lf_text.is_empty() || ranges.is_empty() {
+        return (String::new(), Vec::new(), false);
+    }
+
+    let lines: Vec<&str> = lf_text.lines().collect();
+    let total = lines.len();
+    let mut out = String::new();
+    let mut shown = Vec::new();
+    let mut left = max_bytes;
+    let mut truncated = false;
+
+    'outer: for range in ranges {
+        let start_idx = range.start_line.saturating_sub(1) as usize;
+        if start_idx >= total {
+            continue;
+        }
+        let end_idx = match range.end_line {
+            Some(end) => (end as usize).min(total),
+            None => total,
+        };
+        for idx in start_idx..end_idx {
+            let Some(&line) = lines.get(idx) else {
+                break;
+            };
+            let row_start = out.len();
+            if !shown.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+            let row_len = out.len().saturating_sub(row_start);
+            let Some(rest) = left.checked_sub(row_len) else {
+                out.truncate(row_start);
+                truncated = true;
+                break 'outer;
+            };
+            left = rest;
+            shown.push(u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX));
+        }
+    }
+
+    (out, shown, truncated)
 }
 
 /// Say that the lines from `line_no` on are missing, and how to get them. `row_len` is the size of

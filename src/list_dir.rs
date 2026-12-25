@@ -2,14 +2,17 @@
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, RelativeResourcePath,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
-use oms_sdk::{HostFsListRequest, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{
+    EpochSnapshot, HostFsListRequest, SdkError, Tool, ToolExecutionContext,
+    fs_grant::authorize_fs_list,
+};
 use serde::Deserialize;
 
-use crate::{DEFAULT_ROOT_HANDLE, extract_fencing_epochs, workspace_read};
+use crate::{DEFAULT_ROOT_HANDLE, resolve_root_handle, workspace_read};
 
 /// Default maximum directory entries returned by `list_dir` when `max_entries` is omitted.
 pub const DEFAULT_MAX_LIST_ENTRIES: u32 = 256;
@@ -20,7 +23,8 @@ pub const MAX_LIST_ENTRIES_CAP: u32 = 4096;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListDirInput {
-    root_handle: String,
+    #[serde(default)]
+    root_handle: Option<String>,
     #[serde(default)]
     path: Option<String>,
     #[serde(default)]
@@ -49,7 +53,7 @@ impl Tool for ListDirTool {
                     "root_handle": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Opaque host-authorized root directory handle."
+                        "description": "Opaque host-authorized root directory handle (defaults to \"workspace\" when omitted)."
                     },
                     "path": {
                         "type": "string",
@@ -61,8 +65,7 @@ impl Tool for ListDirTool {
                         "maximum": MAX_LIST_ENTRIES_CAP,
                         "description": "Optional maximum number of entries to return (defaults to 256, capped at 4096)."
                     }
-                },
-                "required": ["root_handle"]
+                }
             }),
             scheduling_class: SchedulingClass::Read,
             conflict_footprint: Some(workspace_read()),
@@ -83,6 +86,47 @@ impl Tool for ListDirTool {
         }
     }
 
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input: ListDirInput = serde_json::from_value(arguments.clone()).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid list_dir arguments: {error}"))
+        })?;
+        let root_handle = resolve_root_handle(input.root_handle)?;
+        let relative_path = match input.path {
+            None => RelativeResourcePath::root(),
+            Some(raw) => RelativeResourcePath::parse(&raw)?,
+        };
+        if matches!(input.max_entries, Some(0)) {
+            return Err(SdkError::InvalidArgument(
+                "list_dir max_entries must be >= 1".into(),
+            ));
+        }
+        Ok(vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: (!relative_path.is_root()).then_some(relative_path),
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: false,
+                allowed_extensions: Vec::new(),
+            },
+        }])
+    }
+
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        let root_handle = arguments
+            .get("root_handle")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let resolved = resolve_root_handle(root_handle).ok()?;
+        Some(ConflictFootprint {
+            read_resources: vec![resolved],
+            ..ConflictFootprint::default()
+        })
+    }
+
     async fn execute(
         &self,
         invocation: ToolInvocation,
@@ -99,7 +143,7 @@ impl Tool for ListDirTool {
                 SdkError::InvalidArgument(format!("invalid list_dir arguments: {error}"))
             })?;
 
-        let root_handle = ResourceHandleId::new(input.root_handle)?;
+        let root_handle = resolve_root_handle(input.root_handle)?;
         let relative_path = match input.path {
             None => RelativeResourcePath::root(),
             Some(raw) => RelativeResourcePath::parse(&raw)?,
@@ -115,7 +159,19 @@ impl Tool for ListDirTool {
             Some(n) => n.min(MAX_LIST_ENTRIES_CAP),
         };
 
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
+        // Fail closed (`CS-34`): require an explicit matching list grant; empty grants never bypass.
+        if !authorize_fs_list(
+            &invocation.granted_capabilities,
+            &root_handle,
+            &relative_path,
+        ) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "list_dir on `{}` under root `{root_handle}` denied by granted capabilities",
+                relative_path.as_str()
+            )));
+        }
+
+        let epochs = EpochSnapshot::from_invocation(&invocation);
         let display_path = if relative_path.is_root() {
             "."
         } else {
@@ -142,9 +198,9 @@ impl Tool for ListDirTool {
                 root_handle,
                 relative_path: relative_path.clone(),
                 max_entries,
-                lease_epoch,
-                policy_epoch,
-                capability_epoch,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await?;
 
@@ -157,7 +213,7 @@ impl Tool for ListDirTool {
             )
             .await?;
 
-        let text = resp
+        let mut lines: Vec<String> = resp
             .entries
             .iter()
             .map(|entry| {
@@ -167,8 +223,13 @@ impl Tool for ListDirTool {
                     format!("{} ({} bytes)", entry.name, entry.byte_size)
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        if resp.truncated {
+            lines.push(format!(
+                "[Partial listing: showing {entry_count} entries, but the directory has more; pass a larger `max_entries` (at most {MAX_LIST_ENTRIES_CAP})]"
+            ));
+        }
+        let text = lines.join("\n");
 
         let entries_json: Vec<serde_json::Value> = resp
             .entries

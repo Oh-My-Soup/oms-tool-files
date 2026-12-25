@@ -10,17 +10,23 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
     ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock,
-    ContentDigest, ContractSlot, LeaseEpoch, LogicalCallId, ModuleId, ModuleManifest,
-    ModuleTransport, PolicyEpoch, PublisherId, ResourceHandleId, SessionId, ToolInvocation,
-    ToolOutput, ToolProgressUpdate, TrustClass, TurnId,
+    ContentDigest, ContractSlot, FsConstraints, LeaseEpoch, LogicalCallId, ModuleId,
+    ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId, RelativeResourcePath,
+    ResourceHandleId, SessionId, ToolInvocation, ToolOutput, ToolProgressUpdate, TrustClass,
+    TurnId,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, ProgressSink, SdkError, Tool,
-    ToolExecutionContext,
+    CancelSignal, EpochSnapshot, HostCapProxy, HostFsDirEntry, HostFsListRequest,
+    HostFsListResponse, HostFsReadRequest, HostFsReadResponse, ProgressReporter, ProgressSink,
+    SdkError, Tool, ToolExecutionContext,
 };
 
-use super::{hashline::format_hashline_window, *};
+use super::{
+    granted_read::GrantedReader,
+    grep_scan::fetch_full_utf8_via_broker,
+    hashline::{format_hashline_ranges, format_hashline_window, format_raw_ranges},
+    *,
+};
 
 struct RecordingProgressSink {
     updates: Mutex<Vec<ToolProgressUpdate>>,
@@ -144,7 +150,16 @@ fn make_invocation(
             policy_epoch: PolicyEpoch::initial(),
             capability_epoch: CapabilityEpoch::initial(),
         }),
-        granted_capabilities: Vec::new(),
+        granted_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(u64::from(MAX_READ_BYTES_CAP)),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        }],
     }
 }
 
@@ -342,6 +357,7 @@ async fn read_file_and_list_dir_reject_traversal_and_invalid_args() {
         .expect("list_dir on root must succeed");
     assert_eq!(listed.details_json["entry_count"], 1);
     assert_eq!(listed.details_json["truncated"], true);
+    assert!(text_of(&listed).contains("Partial listing: showing 1 entries"));
 
     let ctx = ToolExecutionContext {
         host_caps: proxy,
@@ -460,6 +476,87 @@ fn hashline_numbering_cannot_amplify_many_empty_lines() {
     );
 }
 
+#[test]
+fn marks_for_gaps_between_ranges_count_against_the_limit() {
+    let ranges: Vec<LineRange> = (1..1000)
+        .step_by(2)
+        .map(|line| LineRange {
+            start_line: line,
+            end_line: Some(line),
+        })
+        .collect();
+    let window = format_hashline_ranges("a.txt", "0000", &"\n".repeat(1000), &ranges, 1000);
+    assert!(window.is_cut);
+    assert!(window.text.len() < 1000 + 256, "{}", window.text.len());
+}
+
+#[test]
+fn raw_ranges_keep_an_empty_first_line() {
+    let range = LineRange {
+        start_line: 1,
+        end_line: Some(3),
+    };
+    let (text, shown, _) = format_raw_ranges("\n\nvalue\n", &[range], 100);
+    assert_eq!((text.as_str(), shown), ("\n\nvalue", vec![1, 2, 3]));
+}
+
+#[test]
+fn an_excluded_directory_can_have_wildcards() {
+    let filter = GlobFilterSet::parse(Some("!src/*/generated;!docs/old"), None, None).unwrap();
+    for (path, is_shown) in [
+        ("src/foo/generated/a/b.rs", false),
+        ("docs/old/a.md", false),
+        ("src/foo/generated2/a.rs", true),
+        ("src/generated/a.rs", true),
+    ] {
+        assert_eq!(filter.matches(path), is_shown, "{path}");
+    }
+}
+
+/// Accepts the first update only.
+struct FailingProgressSink(Mutex<bool>);
+
+#[async_trait]
+impl ProgressSink for FailingProgressSink {
+    async fn report(&self, _update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
+            return Err(SdkError::Internal("lost connection".to_owned()));
+        }
+
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn read_file_does_not_report_lines_that_the_caller_never_gets() {
+    let observed = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&observed);
+    let tool = ObservableReadFileTool::new().with_observer(Arc::new(move |_, _, _| {
+        *counter.lock().unwrap() += 1;
+    }));
+    let ctx = ToolExecutionContext {
+        host_caps: Arc::new(MockHostProxy::new()),
+        progress: ProgressReporter::new(
+            LogicalCallId::new(1),
+            Arc::new(FailingProgressSink(Mutex::new(false))),
+        ),
+        cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    };
+    let input = serde_json::json!({ "root_handle": "workspace-root", "path": "hello.txt" });
+    let result = tool
+        .execute(make_invocation("read_file", input, 5), ctx)
+        .await;
+    assert!(matches!(result, Err(SdkError::Internal(_))));
+    assert_eq!(*observed.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_glob_list_is_not_split_in_a_negated_class_that_starts_with_a_bracket() {
+    let filter = GlobFilterSet::parse(Some("[!];a].rs;*.md"), None, None).unwrap();
+    assert_eq!(filter.includes, ["[!];a].rs", "*.md"]);
+}
+
 #[tokio::test]
 async fn read_file_hashline_streams_files_larger_than_single_chunk_cap() {
     let mut big = String::new();
@@ -512,6 +609,38 @@ async fn read_file_hashline_streams_files_larger_than_single_chunk_cap() {
     assert!(text.starts_with(&format!("[big.txt#{expected_tag}]")));
     assert!(text.contains("9999:line_09999_"));
     assert!(text.contains("10000:line_10000_"));
+}
+
+#[tokio::test]
+async fn a_further_read_of_grep_needs_a_grant_for_the_file() {
+    let ctx = ToolExecutionContext {
+        host_caps: Arc::new(MockHostProxy::new()),
+        progress: ProgressReporter::noop(LogicalCallId::new(1)),
+        cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    };
+    let invocation = make_invocation("grep", serde_json::json!({}), 5);
+    let root_handle = ResourceHandleId::new("workspace-root").unwrap();
+    let path = RelativeResourcePath::parse("hello.txt").unwrap();
+    let mut reader = GrantedReader {
+        ctx: &ctx,
+        root_handle: &root_handle,
+        granted_capabilities: &invocation.granted_capabilities,
+        epochs: EpochSnapshot::from_invocation(&invocation),
+    };
+    let (text, _) = fetch_full_utf8_via_broker(&reader, &path, 100)
+        .await
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("Hello, OMS v2!\n"));
+
+    let other_file = [CapabilitySpec::FsRead {
+        root_handle: root_handle.clone(),
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints::default(),
+    }];
+    reader.granted_capabilities = &other_file;
+    let denied = fetch_full_utf8_via_broker(&reader, &path, 100).await;
+    assert!(matches!(denied, Err(SdkError::CapabilityDenied(_))));
 }
 
 /// Read `content` as `a.txt` with the extra `arguments`. Returns the output and what the observer
@@ -683,4 +812,51 @@ async fn tags_and_lines_are_those_of_the_edit_tool() {
         assert_eq!(text_of(&output), expected, "{content:?}");
         assert_eq!(output.details_json["file_hash"], tag);
     }
+}
+
+#[tokio::test]
+async fn read_file_and_list_dir_fail_closed_on_empty_grants_and_list_dir_defaults_workspace() {
+    let mut proxy = MockHostProxy::new();
+    proxy.allowed_root = ResourceHandleId::new("workspace").unwrap();
+    let proxy = Arc::new(proxy);
+
+    let make_ctx = || ToolExecutionContext {
+        host_caps: proxy.clone(),
+        progress: ProgressReporter::noop(LogicalCallId::new(1)),
+        cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    };
+
+    // Empty `granted_capabilities` MUST fail closed on `read_file` and `list_dir` (`CS-34`).
+    let mut empty_read =
+        make_invocation("read_file", serde_json::json!({ "path": "hello.txt" }), 5);
+    empty_read.granted_capabilities.clear();
+    assert!(matches!(
+        ReadFileTool.execute(empty_read.clone(), make_ctx()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(matches!(
+        ObservableReadFileTool::new()
+            .execute(empty_read, make_ctx())
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    let mut empty_list = make_invocation("list_dir", serde_json::json!({}), 5);
+    empty_list.granted_capabilities.clear();
+    assert!(matches!(
+        ListDirTool.execute(empty_list, make_ctx()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Omitting `root_handle` on `list_dir` defaults to `"workspace"`.
+    let mut implicit_list = make_invocation("list_dir", serde_json::json!({}), 5);
+    implicit_list.granted_capabilities = ListDirTool
+        .invocation_capabilities(&serde_json::json!({}))
+        .unwrap();
+    let out = ListDirTool
+        .execute(implicit_list, make_ctx())
+        .await
+        .expect("list_dir with omitted root_handle must default to workspace");
+    assert_eq!(out.details_json["entry_count"], 2);
 }
