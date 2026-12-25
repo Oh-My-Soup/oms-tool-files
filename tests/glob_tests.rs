@@ -33,6 +33,7 @@ struct MockGlobBroker {
     entries: BTreeMap<String, MockEntry>,
     force_truncated: bool,
     broker_cap_override: Option<usize>,
+    skipped_entries: u64,
     recorded_patterns: std::sync::Mutex<Vec<String>>,
 }
 
@@ -46,6 +47,7 @@ impl MockGlobBroker {
             entries: BTreeMap::new(),
             force_truncated: false,
             broker_cap_override: None,
+            skipped_entries: 0,
             recorded_patterns: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -191,7 +193,7 @@ impl HostCapProxy for MockGlobBroker {
         Ok(HostFsGlobResponse {
             entries: results,
             truncated,
-            skipped_entries: 0,
+            skipped_entries: self.skipped_entries,
         })
     }
 }
@@ -671,4 +673,41 @@ async fn glob_brokered_falls_back_to_wildcard_when_prefix_expansion_exceeds_walk
     assert_eq!(recorded, vec!["**/*"]);
     assert_eq!(out.details_json["entry_count"], 1);
     assert_eq!(out.details_json["entries"][0]["path"], near_limit_name);
+}
+
+#[tokio::test]
+async fn glob_surfaces_broker_skipped_entries_in_text_and_details() {
+    let mut broker = MockGlobBroker::new("workspace", 5);
+    broker.add_file("src/visible.rs", 10, Some(100));
+    broker.skipped_entries = 3;
+    let proxy = Arc::new(broker);
+
+    let non_empty = GlobTool::new()
+        .execute(
+            make_invocation(serde_json::json!({ "pattern": "**/*.rs" }), 5),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("glob with skipped entries must succeed");
+    assert_eq!(non_empty.details_json["skipped_entries"], 3);
+    assert!(
+        text_of(&non_empty).contains("3 workspace entries could not be read or were skipped"),
+        "non-empty glob must report skipped_entries: {}",
+        text_of(&non_empty)
+    );
+
+    let empty = GlobTool::new()
+        .execute(
+            make_invocation(serde_json::json!({ "pattern": "**/*.py" }), 5),
+            make_ctx(proxy),
+        )
+        .await
+        .expect("empty glob with skipped entries must succeed");
+    assert_eq!(empty.details_json["entry_count"], 0);
+    assert_eq!(empty.details_json["skipped_entries"], 3);
+    assert!(
+        text_of(&empty).contains("3 workspace entries could not be read or were skipped"),
+        "empty glob must report skipped_entries: {}",
+        text_of(&empty)
+    );
 }

@@ -5,7 +5,9 @@
 //! - Inline path selectors (`path.rs:10-50`, `path.rs:-20`, `path.rs:10-20,40-50`,
 //!   `path.rs:conflicts`, `path.rs:raw`, and compounds like `path.rs:10-50:raw`).
 //! - Opt-in suffix-match path suggestions on `NotFound` (never silently opening unapproved files).
-//! - Read-only Jupyter `.ipynb` cell view (`# %% [code|markdown|raw] cell:N`; use `:raw` for JSON).
+//! - Read-only Jupyter `.ipynb` cell view (`# %% [code|markdown|raw] cell:N`; pass
+//!   `hashline: true` or `offset_line`/`limit_lines` for numbered JSON with `[PATH#TAG]`, or
+//!   `:raw` for verbatim JSON).
 //! - Multimodal [`oms_contracts::ContentBlock::ImageRef`] return for raster images
 //!   (PNG/JPEG/WebP/GIF) strictly when an [`ImageBlobRecorder`] accepts the bytes.
 //! - Pluggable [`InternalUriResolver`] dispatch with fail-closed default when unregistered.
@@ -19,28 +21,25 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_sdk::{EpochSnapshot, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{EpochSnapshot, SdkError, Tool, ToolExecutionContext, fs_grant::authorize_fs_read};
 use serde::Deserialize;
 
 use crate::{
     DEFAULT_ROOT_HANDLE,
-    hashline::{
-        compute_hashline_tag, format_hashline_ranges, format_hashline_window, format_raw_ranges,
-        normalize_lf_no_bom,
-    },
+    hashline::{compute_hashline_tag, normalize_lf_no_bom},
     image_read::{
         DEFAULT_MAX_IMAGE_READ_BYTES, ImageBlobRecorder, clamp_max_image_bytes,
         has_image_extension, sniff_raster_image_mime,
     },
     notebook::{is_notebook_path, notebook_to_cell_view},
     read_selector::{
-        ParsedReadSelector, ResolvedReadSelector, format_conflicts_view, parse_selector,
-        scan_conflict_blocks, split_path_and_selector, split_uri_and_selector,
+        ParsedReadSelector, ResolvedReadSelector, parse_selector, split_path_and_selector,
+        split_uri_and_selector,
     },
     read_uri::{
-        InternalUriReadOptions, build_image_tool_output, complete_displayed_lines_in_prefix,
-        decode_utf8, execute_internal_uri_read, find_suffix_match_candidates, read_file_chunks,
-        truncate_utf8_to_max_bytes,
+        InternalUriReadOptions, ReadExtent, TextRenderOptions, build_image_tool_output,
+        decode_utf8, execute_internal_uri_read, find_suffix_match_candidates,
+        format_notebook_cell_view_bounded, read_file_chunks, render_resolved_text_selection,
     },
     resolve_root_handle,
     uri_resolver::{
@@ -202,7 +201,7 @@ fn read_file_descriptor(
         "Pass `hashline: true` for `[PATH#TAG]\\n1:LINE...` numbered output."
     };
     let description = format!(
-        "Read a bounded file{uri_clause} via the OMS Host Capability Broker. Supports inline selectors (`path.rs:10-50`, `path.rs:-20`, `path.rs:10-20,40-50`, `path.rs:conflicts`, `path.rs:raw`), read-only `.ipynb` cell views (use `:raw` for JSON), and multimodal raster images when the session supports image blobs. {hashline_clause}"
+        "Read a bounded file{uri_clause} via the OMS Host Capability Broker. Supports inline selectors (`path.rs:10-50`, `path.rs:-20`, `path.rs:10-20,40-50`, `path.rs:conflicts`, `path.rs:raw`), read-only `.ipynb` cell views (pass `hashline: true` or `offset_line`/`limit_lines` to read numbered JSON lines with `[PATH#TAG]` for `edit`, or `:raw` for verbatim JSON), and multimodal raster images when the session supports image blobs. {hashline_clause}"
     );
     let path_description = format!(
         "Relative slash-separated file path beneath root_handle (with optional inline selector such as `:10-50`, `:-20`, `:10-20,40-50`, `:conflicts`, or `:raw`){path_uri_clause}."
@@ -470,12 +469,21 @@ async fn execute_read_file(
         } => (root_handle, relative_path, selector),
     };
 
+    // Fail closed (`CS-34`): require an explicit matching read grant; empty grants never bypass.
+    if !authorize_fs_read(
+        &invocation.granted_capabilities,
+        &root_handle,
+        &relative_path,
+        u64::from(max_bytes),
+    ) {
+        return Err(SdkError::CapabilityDenied(format!(
+            "read_file on `{}` under root `{root_handle}` denied by granted capabilities",
+            relative_path.as_str()
+        )));
+    }
+
     let wants_hashline = compute_wants_hashline(&selector, &input, cfg.default_hashline);
-    let EpochSnapshot {
-        lease_epoch,
-        policy_epoch,
-        capability_epoch,
-    } = EpochSnapshot::from_invocation(&invocation);
+    let epochs = EpochSnapshot::from_invocation(&invocation);
 
     ctx.progress
         .emit(
@@ -494,30 +502,47 @@ async fn execute_read_file(
         ));
     }
 
-    let is_notebook_candidate =
-        is_notebook_path(relative_path.as_str()) && offset == 0 && !selector.is_raw();
+    let is_notebook_candidate = is_notebook_path(relative_path.as_str())
+        && offset == 0
+        && input.hashline != Some(true)
+        && input.offset_line.is_none()
+        && input.limit_lines.is_none()
+        && !selector.is_raw()
+        && !matches!(selector, ParsedReadSelector::Conflicts);
     let is_image_candidate = has_image_extension(relative_path.as_str())
         && offset == 0
         && !selector.is_raw()
         && input.hashline != Some(true)
         && input.offset_line.is_none()
         && input.limit_lines.is_none()
-        && matches!(selector, ParsedReadSelector::None);
+        && matches!(selector, ParsedReadSelector::WholeFile);
 
-    let needs_whole_file =
-        (wants_hashline || !matches!(selector, ParsedReadSelector::None) || is_notebook_candidate)
-            && offset == 0;
+    let needs_whole_file = (wants_hashline
+        || !matches!(selector, ParsedReadSelector::WholeFile)
+        || is_notebook_candidate)
+        && offset == 0;
     let must_have_whole_file = input.hashline == Some(true)
         || input.offset_line.is_some()
         || input.limit_lines.is_some()
-        || !matches!(selector, ParsedReadSelector::None | ParsedReadSelector::Raw);
+        || !matches!(
+            selector,
+            ParsedReadSelector::WholeFile | ParsedReadSelector::Raw
+        );
 
-    let read_cap_limit = if is_image_candidate {
-        cfg.max_image_bytes
-    } else if needs_whole_file {
-        MAX_HASHLINE_FILE_BYTES
+    let read_extent = if is_image_candidate {
+        ReadExtent::ImageFile {
+            max_image_bytes: cfg.max_image_bytes,
+        }
+    } else if !needs_whole_file {
+        ReadExtent::SingleChunk
+    } else if must_have_whole_file {
+        ReadExtent::RequiredWholeFile {
+            max_whole_bytes: MAX_HASHLINE_FILE_BYTES,
+        }
     } else {
-        max_len
+        ReadExtent::BestEffortWholeFile {
+            max_whole_bytes: MAX_HASHLINE_FILE_BYTES,
+        }
     };
 
     // Attempt brokered read; on `NotFound`, surface authorized suffix-match suggestions in the
@@ -528,11 +553,8 @@ async fn execute_read_file(
         &relative_path,
         offset,
         max_bytes,
-        needs_whole_file || is_image_candidate,
-        must_have_whole_file,
-        is_image_candidate,
-        read_cap_limit,
-        (lease_epoch, policy_epoch, capability_epoch),
+        read_extent,
+        epochs,
     )
     .await;
 
@@ -544,7 +566,7 @@ async fn execute_read_file(
                 &root_handle,
                 &relative_path,
                 &invocation.granted_capabilities,
-                (lease_epoch, policy_epoch, capability_epoch),
+                epochs,
             )
             .await?;
             match candidates.as_slice() {
@@ -574,7 +596,7 @@ async fn execute_read_file(
         && input.hashline != Some(true)
         && input.offset_line.is_none()
         && input.limit_lines.is_none()
-        && matches!(selector, ParsedReadSelector::None)
+        && matches!(selector, ParsedReadSelector::WholeFile)
         && raw_bytes.len() <= cfg.max_image_bytes;
 
     if can_emit_image {
@@ -617,21 +639,20 @@ async fn execute_read_file(
     let mut conflict_blocks_json: Option<Vec<serde_json::Value>> = None;
 
     let text = if full_utf8 {
-        let (effective_raw, projected_notebook) =
-            if is_notebook_path(relative_path.as_str()) && !selector.is_raw() {
-                match notebook_to_cell_view(&raw_text, relative_path.as_str()) {
-                    Ok(projection) => {
-                        notebook_meta = Some((projection.cell_count, projection.language));
-                        (projection.text, true)
-                    }
-                    Err(err) => {
-                        notebook_parse_error = Some(err.to_string());
-                        (raw_text, false)
-                    }
+        let (effective_raw, projected_notebook) = if is_notebook_candidate {
+            match notebook_to_cell_view(&raw_text, relative_path.as_str()) {
+                Ok(projection) => {
+                    notebook_meta = Some((projection.cell_count, projection.language));
+                    (projection.text, true)
                 }
-            } else {
-                (raw_text, false)
-            };
+                Err(err) => {
+                    notebook_parse_error = Some(err.to_string());
+                    (raw_text, false)
+                }
+            }
+        } else {
+            (raw_text, false)
+        };
 
         let lf_text = normalize_lf_no_bom(&effective_raw);
         let total_lines = u32::try_from(lf_text.lines().count()).unwrap_or(u32::MAX);
@@ -641,144 +662,47 @@ async fn execute_read_file(
             // Read-only cell projection: never emit a file hashline tag or notify the edit
             // observer because the projected cell text does not match the on-disk `.ipynb` JSON.
             format_label = "notebook";
-            match resolved_selector {
-                ResolvedReadSelector::Lines { ranges, .. } => {
-                    let (rendered, _, cut) = format_raw_ranges(&lf_text, &ranges, max_len);
-                    truncated = cut;
-                    bytes_read = rendered.len() as u64;
-                    rendered
-                }
+            let ranges_opt = match resolved_selector {
+                ResolvedReadSelector::Lines { ref ranges, .. } => Some(ranges.as_slice()),
                 ResolvedReadSelector::Conflicts
                 | ResolvedReadSelector::Raw
-                | ResolvedReadSelector::None => {
-                    let out = truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated);
-                    if truncated {
-                        bytes_read = out.len() as u64;
-                    }
-                    out
-                }
-            }
+                | ResolvedReadSelector::WholeFile => None,
+            };
+            let (rendered, cut) = format_notebook_cell_view_bounded(&lf_text, ranges_opt, max_len);
+            truncated = cut;
+            bytes_read = rendered.len() as u64;
+            rendered
         } else {
             let tag = compute_hashline_tag(&lf_text);
             file_hash_opt = Some(tag.clone());
 
-            match resolved_selector {
-                ResolvedReadSelector::Conflicts => {
-                    format_label = "conflicts";
-                    let blocks = scan_conflict_blocks(&lf_text);
-                    conflict_blocks_json = Some(
-                        blocks
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, block)| {
-                                serde_json::json!({
-                                    "index": idx.saturating_add(1),
-                                    "start_line": block.start_line,
-                                    "separator_line": block.separator_line,
-                                    "end_line": block.end_line,
-                                    "ours_label": block.ours_label,
-                                    "theirs_label": block.theirs_label,
-                                })
-                            })
-                            .collect(),
-                    );
-                    let (rendered, displayed, cut) = format_conflicts_view(
-                        relative_path.as_str(),
-                        &tag,
-                        &lf_text,
-                        &blocks,
-                        max_len,
-                    );
-                    truncated = cut;
-                    if let Some(obs) = cfg.observer {
-                        obs(relative_path.as_str(), &lf_text, Some(&displayed));
-                    }
-                    rendered
-                }
-                ResolvedReadSelector::Lines { ranges, raw } => {
-                    if raw || !wants_hashline {
-                        format_label = "raw";
-                        let (rendered, displayed, cut) =
-                            format_raw_ranges(&lf_text, &ranges, max_len);
-                        truncated = cut;
-                        if let Some(obs) = cfg.observer {
-                            obs(relative_path.as_str(), &lf_text, Some(&displayed));
-                        }
-                        rendered
-                    } else {
-                        format_label = "hashline";
-                        let window = format_hashline_ranges(
-                            relative_path.as_str(),
-                            &tag,
-                            &lf_text,
-                            &ranges,
-                            max_len,
-                        );
-                        truncated = window.is_cut;
-                        if let Some(obs) = cfg.observer {
-                            obs(
-                                relative_path.as_str(),
-                                &lf_text,
-                                window.displayed.as_deref(),
-                            );
-                        }
-                        window.text
-                    }
-                }
-                ResolvedReadSelector::Raw => {
-                    format_label = "raw";
-                    let out = truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated);
-                    if truncated {
-                        bytes_read = out.len() as u64;
-                    }
-                    if let Some(obs) = cfg.observer {
-                        if truncated {
-                            let displayed = complete_displayed_lines_in_prefix(&lf_text, &out);
-                            obs(relative_path.as_str(), &lf_text, Some(&displayed));
-                        } else {
-                            obs(relative_path.as_str(), &lf_text, None);
-                        }
-                    }
-                    out
-                }
-                ResolvedReadSelector::None => {
-                    if wants_hashline {
-                        format_label = "hashline";
-                        let window = format_hashline_window(
-                            relative_path.as_str(),
-                            &tag,
-                            &lf_text,
-                            input.offset_line,
-                            input.limit_lines,
-                            max_len,
-                        );
-                        truncated = window.is_cut;
-                        if let Some(obs) = cfg.observer {
-                            obs(
-                                relative_path.as_str(),
-                                &lf_text,
-                                window.displayed.as_deref(),
-                            );
-                        }
-                        window.text
-                    } else {
-                        let out =
-                            truncate_utf8_to_max_bytes(effective_raw, max_len, &mut truncated);
-                        if truncated {
-                            bytes_read = out.len() as u64;
-                        }
-                        if let Some(obs) = cfg.observer {
-                            if truncated {
-                                let displayed = complete_displayed_lines_in_prefix(&lf_text, &out);
-                                obs(relative_path.as_str(), &lf_text, Some(&displayed));
-                            } else {
-                                obs(relative_path.as_str(), &lf_text, None);
-                            }
-                        }
-                        out
-                    }
-                }
+            let rendered = render_resolved_text_selection(
+                relative_path.as_str(),
+                &tag,
+                effective_raw,
+                &lf_text,
+                resolved_selector,
+                TextRenderOptions {
+                    wants_hashline,
+                    offset_line: input.offset_line,
+                    limit_lines: input.limit_lines,
+                    max_len,
+                },
+            );
+            format_label = rendered.format_label;
+            truncated = rendered.truncated;
+            if let Some(override_bytes) = rendered.bytes_read_override {
+                bytes_read = override_bytes;
             }
+            conflict_blocks_json = rendered.conflict_blocks_json;
+            if let Some(obs) = cfg.observer {
+                obs(
+                    relative_path.as_str(),
+                    &lf_text,
+                    rendered.displayed_lines.as_deref(),
+                );
+            }
+            rendered.text
         }
     } else {
         raw_text
@@ -863,7 +787,11 @@ fn validate_selector_combinations(
             "read_file cannot combine `:raw` selector with `hashline: true`".into(),
         ));
     }
-    if !matches!(selector, ParsedReadSelector::None | ParsedReadSelector::Raw) && offset > 0 {
+    if !matches!(
+        selector,
+        ParsedReadSelector::WholeFile | ParsedReadSelector::Raw
+    ) && offset > 0
+    {
         return Err(SdkError::InvalidArgument(
             "read_file cannot combine byte offset > 0 with an inline line or conflicts selector"
                 .into(),

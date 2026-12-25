@@ -33,6 +33,8 @@ struct MockGrepBroker {
     expected_capability: CapabilityEpoch,
     files: BTreeMap<String, String>,
     truncate_lines_to: Option<usize>,
+    broker_match_cap: Option<usize>,
+    skipped_entries: u64,
     total_read_bytes: AtomicU64,
 }
 
@@ -45,6 +47,8 @@ impl MockGrepBroker {
             expected_capability: CapabilityEpoch::initial(),
             files: BTreeMap::new(),
             truncate_lines_to: Some(MAX_GREP_LINE_BYTES),
+            broker_match_cap: None,
+            skipped_entries: 0,
             total_read_bytes: AtomicU64::new(0),
         }
     }
@@ -146,33 +150,38 @@ impl HostCapProxy for MockGrepBroker {
             scanned = scanned.saturating_add(1);
             for (idx, line) in text.lines().enumerate() {
                 if let Some(found) = compiled.find(line) {
-                    let line_text = match self.truncate_lines_to {
+                    let (line_text, line_truncated) = match self.truncate_lines_to {
                         Some(limit) if line.len() > limit => {
                             let mut cut = limit;
                             while cut > 0 && !line.is_char_boundary(cut) {
                                 cut -= 1;
                             }
-                            line.get(..cut).unwrap_or_default().to_owned()
+                            (line.get(..cut).unwrap_or_default().to_owned(), true)
                         }
-                        _ => line.to_owned(),
+                        _ => (line.to_owned(), false),
                     };
                     matches.push(HostFsGrepMatch {
                         relative_path: RelativeResourcePath::parse(path).unwrap(),
                         line_number: (idx + 1) as u64,
                         column: u32::try_from(found.start()).ok(),
                         line_text,
+                        line_truncated,
                     });
                 }
             }
         }
-        let max = req.max_matches as usize;
+        let max = self
+            .broker_match_cap
+            .map_or(req.max_matches as usize, |cap| {
+                cap.min(req.max_matches as usize)
+            });
         let truncated = matches.len() > max;
         matches.truncate(max);
         Ok(HostFsGrepResponse {
             matches,
             truncated,
             files_scanned: scanned,
-            skipped_entries: 0,
+            skipped_entries: self.skipped_entries,
         })
     }
 }
@@ -438,19 +447,10 @@ async fn grep_marks_truncated_long_lines_and_excludes_them_from_seen_lines() {
 
     let records = Arc::new(Mutex::new(Vec::<GrepProvenanceRecord>::new()));
     let rec_clone = Arc::clone(&records);
-    let observed = Arc::new(Mutex::new(Vec::<(String, Option<Vec<u32>>)>::new()));
-    let obs_clone = Arc::clone(&observed);
 
-    let tool = GrepTool::new()
-        .with_provenance_recorder(Arc::new(move |record| {
-            rec_clone.lock().unwrap().push(record.clone());
-        }))
-        .with_read_observer(Arc::new(move |path, _text, lines| {
-            obs_clone
-                .lock()
-                .unwrap()
-                .push((path.to_owned(), lines.map(<[u32]>::to_vec)));
-        }));
+    let tool = GrepTool::new().with_provenance_recorder(Arc::new(move |record| {
+        rec_clone.lock().unwrap().push(record.clone());
+    }));
 
     let out = tool
         .execute(
@@ -479,13 +479,10 @@ async fn grep_marks_truncated_long_lines_and_excludes_them_from_seen_lines() {
     let recs = records.lock().unwrap();
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].seen_lines, vec![1, 3]);
-    let obs = observed.lock().unwrap();
-    assert_eq!(obs.len(), 1);
-    assert_eq!(obs[0].1, Some(vec![1, 3]));
 }
 
 #[tokio::test]
-async fn grep_invokes_provenance_recorder_and_read_observer_for_complete_lines() {
+async fn grep_invokes_provenance_recorder_for_complete_lines() {
     let mut broker = MockGrepBroker::new("workspace", 5);
     let source = "l1\nl2\nmatch_here\nl4\nl5\n";
     broker.insert("src/prov.rs", source);
@@ -493,19 +490,10 @@ async fn grep_invokes_provenance_recorder_and_read_observer_for_complete_lines()
 
     let records = Arc::new(Mutex::new(Vec::<GrepProvenanceRecord>::new()));
     let rec_clone = Arc::clone(&records);
-    let observed = Arc::new(Mutex::new(Vec::<(String, Option<Vec<u32>>)>::new()));
-    let obs_clone = Arc::clone(&observed);
 
-    let tool = GrepTool::new()
-        .with_provenance_recorder(Arc::new(move |record| {
-            rec_clone.lock().unwrap().push(record.clone());
-        }))
-        .with_read_observer(Arc::new(move |path, _text, lines| {
-            obs_clone
-                .lock()
-                .unwrap()
-                .push((path.to_owned(), lines.map(<[u32]>::to_vec)));
-        }));
+    let tool = GrepTool::new().with_provenance_recorder(Arc::new(move |record| {
+        rec_clone.lock().unwrap().push(record.clone());
+    }));
 
     tool.execute(
         make_invocation(
@@ -524,17 +512,13 @@ async fn grep_invokes_provenance_recorder_and_read_observer_for_complete_lines()
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].root_handle.as_str(), "workspace");
     assert_eq!(recs[0].relative_path.as_str(), "src/prov.rs");
-    assert_eq!(recs[0].file_text.as_deref(), Some(source));
-    assert_eq!(
-        recs[0].file_hash.as_deref(),
-        Some(compute_hashline_tag(source).as_str())
-    );
+    let snap = recs[0]
+        .snapshot
+        .as_ref()
+        .expect("file snapshot must be attached when full file text is loaded");
+    assert_eq!(snap.file_text, source);
+    assert_eq!(snap.file_hash, compute_hashline_tag(source));
     assert_eq!(recs[0].seen_lines, vec![2, 3, 4]);
-
-    let obs = observed.lock().unwrap();
-    assert_eq!(obs.len(), 1);
-    assert_eq!(obs[0].0, "src/prov.rs");
-    assert_eq!(obs[0].1, Some(vec![2, 3, 4]));
 }
 
 #[tokio::test]
@@ -725,8 +709,8 @@ async fn grep_bounds_total_output_bytes_and_cumulative_file_loads() {
     let loaded_texts = Arc::new(Mutex::new(0_usize));
     let loaded_clone = Arc::clone(&loaded_texts);
     let heavy_tool = GrepTool::new().with_provenance_recorder(Arc::new(move |rec| {
-        if let Some(ref txt) = rec.file_text {
-            *loaded_clone.lock().unwrap() += txt.len();
+        if let Some(ref snap) = rec.snapshot {
+            *loaded_clone.lock().unwrap() += snap.file_text.len();
         }
     }));
 
@@ -755,5 +739,151 @@ async fn grep_bounds_total_output_bytes_and_cumulative_file_loads() {
         heavy_proxy.total_read_bytes.load(Ordering::Relaxed)
             <= (MAX_GREP_TOTAL_FILE_TEXT_BYTES + 1024 * 1024) as u64,
         "broker fs_read bytes exceeded cumulative cap"
+    );
+}
+
+#[tokio::test]
+async fn grep_reports_early_broker_truncation_when_local_filters_leave_zero_matches() {
+    let mut broker = MockGrepBroker::new("workspace", 5);
+    let mut big = String::new();
+    for idx in 1..=3_000_usize {
+        use std::fmt::Write as _;
+        writeln!(big, "let line_{idx} = {idx};").unwrap();
+    }
+    broker.insert("big.rs", &big);
+    broker.insert("z_other.rs", "let target = 99;\n");
+    broker.broker_match_cap = Some(1_000);
+    let proxy = Arc::new(broker);
+
+    // 1. Line range past the broker's 1,000-match cap must report early truncation, not "No matches found."
+    let range_out = GrepTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "pattern": "let",
+                    "path": "big.rs:2500-2510"
+                }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("line-range grep past broker cap must succeed");
+    assert_eq!(range_out.details_json["match_count"], 0);
+    assert_eq!(range_out.details_json["truncated"], true);
+    assert_eq!(range_out.details_json["has_more"], true);
+    let range_text = text_of(&range_out);
+    assert!(
+        range_text.contains("stopped early") && !range_text.starts_with("No matches found."),
+        "must warn about early broker truncation: {range_text}"
+    );
+
+    // 2. `exclude` filtering out all 1,000 broker matches must also report early truncation.
+    let excl_out = GrepTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "pattern": "let",
+                    "exclude": ["big.rs"]
+                }),
+                5,
+            ),
+            make_ctx(proxy),
+        )
+        .await
+        .expect("excluded grep past broker cap must succeed");
+    assert_eq!(excl_out.details_json["match_count"], 0);
+    assert_eq!(excl_out.details_json["truncated"], true);
+    assert_eq!(excl_out.details_json["has_more"], true);
+    assert!(text_of(&excl_out).contains("stopped early"));
+}
+
+#[tokio::test]
+async fn grep_marks_multibyte_utf8_broker_truncated_line_below_byte_cap_and_surfaces_skipped_entries()
+ {
+    let mut broker = MockGrepBroker::new("workspace", 5);
+    // 2,000 3-byte Korean characters (6,000 bytes) cut at UTF-8 char boundary -> 2,046 bytes (< 2,048).
+    let korean_long = format!("한{}", "가".repeat(1_999));
+    broker.insert("i18n/korean.txt", &format!("{korean_long}\n"));
+    // Exact 2,048-byte untruncated ASCII line must NOT be falsely marked as truncated.
+    let exact_cap = format!("EXACT_{}", "a".repeat(MAX_GREP_LINE_BYTES - 6));
+    assert_eq!(exact_cap.len(), MAX_GREP_LINE_BYTES);
+    broker.insert("ascii/exact.txt", &format!("{exact_cap}\n"));
+    broker.skipped_entries = 2;
+    let proxy = Arc::new(broker);
+
+    let korean_out = GrepTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "pattern": "한",
+                    "path": "i18n/korean.txt"
+                }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("multibyte Korean grep must succeed");
+    assert_eq!(korean_out.details_json["truncated"], true);
+    assert_eq!(korean_out.details_json["line_truncated"], true);
+    assert_eq!(
+        korean_out.details_json["matches"][0]["line_truncated"],
+        true
+    );
+    assert_eq!(korean_out.details_json["skipped_entries"], 2);
+    let korean_line_len = korean_out.details_json["matches"][0]["line_text"]
+        .as_str()
+        .unwrap()
+        .len();
+    assert!(
+        korean_line_len < MAX_GREP_LINE_BYTES,
+        "expected multibyte cut strictly below MAX_GREP_LINE_BYTES, got {korean_line_len}"
+    );
+    let korean_text = text_of(&korean_out);
+    assert!(
+        korean_text.contains("1:(truncated)|한") && korean_text.contains("… [truncated]"),
+        "truncated multibyte line must omit fake 4-hex tag and mark truncation: {korean_text}"
+    );
+    assert!(
+        korean_text.contains("2 workspace entries could not be read or were skipped"),
+        "non-empty grep must report skipped_entries: {korean_text}"
+    );
+
+    let exact_out = GrepTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "pattern": "EXACT_",
+                    "path": "ascii/exact.txt"
+                }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("exact 2048-byte untruncated line must succeed");
+    assert_eq!(exact_out.details_json["line_truncated"], false);
+    assert_eq!(
+        exact_out.details_json["matches"][0]["line_truncated"],
+        false
+    );
+    assert!(
+        !text_of(&exact_out).contains("(truncated)"),
+        "exact 2048-byte untruncated line must not be falsely flagged as truncated"
+    );
+
+    let zero_out = GrepTool::new()
+        .execute(
+            make_invocation(serde_json::json!({ "pattern": "does_not_exist_xyz" }), 5),
+            make_ctx(proxy),
+        )
+        .await
+        .expect("zero-hit grep with skipped entries must succeed");
+    assert_eq!(zero_out.details_json["skipped_entries"], 2);
+    assert!(
+        text_of(&zero_out).contains("2 workspace entries could not be read or were skipped"),
+        "empty grep must report skipped_entries: {}",
+        text_of(&zero_out)
     );
 }

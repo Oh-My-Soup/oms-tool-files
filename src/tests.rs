@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
     ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock,
-    ContentDigest, ContractSlot, LeaseEpoch, LogicalCallId, ModuleId, ModuleManifest,
-    ModuleTransport, PolicyEpoch, PublisherId, ResourceHandleId, SessionId, ToolInvocation,
-    ToolOutput, ToolProgressUpdate, TrustClass, TurnId,
+    ContentDigest, ContractSlot, FsConstraints, LeaseEpoch, LogicalCallId, ModuleId,
+    ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId, ResourceHandleId, SessionId,
+    ToolInvocation, ToolOutput, ToolProgressUpdate, TrustClass, TurnId,
 };
 use oms_sdk::{
     CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
@@ -144,7 +144,16 @@ fn make_invocation(
             policy_epoch: PolicyEpoch::initial(),
             capability_epoch: CapabilityEpoch::initial(),
         }),
-        granted_capabilities: Vec::new(),
+        granted_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(u64::from(MAX_READ_BYTES_CAP)),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        }],
     }
 }
 
@@ -685,26 +694,49 @@ async fn tags_and_lines_are_those_of_the_edit_tool() {
     }
 }
 
-#[test]
-fn strip_hashline_prefixes_preserves_timestamps_and_strips_verified_tags() {
-    let schedule = "09:00|Standup\n10:30|Review\n14:15|Retro\n";
-    let untouched = strip_hashline_prefixes(schedule);
-    assert!(!untouched.stripped);
-    assert_eq!(untouched.text, schedule);
+#[tokio::test]
+async fn read_file_and_list_dir_fail_closed_on_empty_grants_and_list_dir_defaults_workspace() {
+    let mut proxy = MockHostProxy::new();
+    proxy.allowed_root = ResourceHandleId::new("workspace").unwrap();
+    let proxy = Arc::new(proxy);
 
-    // 4-hex prefix whose tag does NOT match the line body must also be preserved.
-    let bogus_tag = "1:0000|fn main() {}\n2:ffff|println!(\"hi\");\n";
-    let untouched_bogus = strip_hashline_prefixes(bogus_tag);
-    assert!(!untouched_bogus.stripped);
-    assert_eq!(untouched_bogus.text, bogus_tag);
+    let make_ctx = || ToolExecutionContext {
+        host_caps: proxy.clone(),
+        progress: ProgressReporter::noop(LogicalCallId::new(1)),
+        cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    };
 
-    // Genuine `format_hashline_line` output IS stripped back to exact original lines.
-    let genuine = format!(
-        "{}\n{}\n",
-        format_hashline_line(1, "fn main() {}"),
-        format_hashline_line(2, "println!(\"hi\");")
-    );
-    let cleaned = strip_hashline_prefixes(&genuine);
-    assert!(cleaned.stripped);
-    assert_eq!(cleaned.text, "fn main() {}\nprintln!(\"hi\");\n");
+    // Empty `granted_capabilities` MUST fail closed on `read_file` and `list_dir` (`CS-34`).
+    let mut empty_read =
+        make_invocation("read_file", serde_json::json!({ "path": "hello.txt" }), 5);
+    empty_read.granted_capabilities.clear();
+    assert!(matches!(
+        ReadFileTool.execute(empty_read.clone(), make_ctx()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(matches!(
+        ObservableReadFileTool::new()
+            .execute(empty_read, make_ctx())
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    let mut empty_list = make_invocation("list_dir", serde_json::json!({}), 5);
+    empty_list.granted_capabilities.clear();
+    assert!(matches!(
+        ListDirTool.execute(empty_list, make_ctx()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Omitting `root_handle` on `list_dir` defaults to `"workspace"`.
+    let mut implicit_list = make_invocation("list_dir", serde_json::json!({}), 5);
+    implicit_list.granted_capabilities = ListDirTool
+        .invocation_capabilities(&serde_json::json!({}))
+        .unwrap();
+    let out = ListDirTool
+        .execute(implicit_list, make_ctx())
+        .await
+        .expect("list_dir with omitted root_handle must default to workspace");
+    assert_eq!(out.details_json["entry_count"], 2);
 }

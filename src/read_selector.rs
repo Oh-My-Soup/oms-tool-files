@@ -30,8 +30,8 @@ impl LineRange {
 /// Parsed representation of an inline read selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedReadSelector {
-    /// No inline selector was present.
-    None,
+    /// No inline selector was present (read whole file / default view).
+    WholeFile,
     /// `:raw` — return verbatim raw text without hashline or notebook formatting.
     Raw,
     /// `:conflicts` — scan and display unresolved git merge conflict blocks.
@@ -49,8 +49,8 @@ pub enum ParsedReadSelector {
 /// Resolved selector after pinning any `:-N` tail against the file's total line count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedReadSelector {
-    /// No inline selector.
-    None,
+    /// No inline selector (whole file / default view).
+    WholeFile,
     /// Verbatim raw output.
     Raw,
     /// Git merge conflict scan.
@@ -71,7 +71,7 @@ impl ParsedReadSelector {
     /// Resolve any `:-N` tail selector against `total_lines`.
     pub fn resolve_tail(self, total_lines: u32) -> ResolvedReadSelector {
         match self {
-            Self::None => ResolvedReadSelector::None,
+            Self::WholeFile => ResolvedReadSelector::WholeFile,
             Self::Raw => ResolvedReadSelector::Raw,
             Self::Conflicts => ResolvedReadSelector::Conflicts,
             Self::Lines { ranges, raw } => ResolvedReadSelector::Lines { ranges, raw },
@@ -207,7 +207,7 @@ fn looks_like_range_or_tail_part(part: &str) -> bool {
 /// Parse an optional selector string (without leading `:`) into a [`ParsedReadSelector`].
 pub fn parse_selector(selector: Option<&str>) -> Result<ParsedReadSelector, SdkError> {
     let Some(raw_sel) = selector else {
-        return Ok(ParsedReadSelector::None);
+        return Ok(ParsedReadSelector::WholeFile);
     };
     if raw_sel.is_empty() {
         return Err(SdkError::InvalidArgument(

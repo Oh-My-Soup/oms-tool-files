@@ -1,10 +1,9 @@
-//! Broker response processing, regex compilation, and bounded file helpers for [`crate::GrepTool`].
+//! Broker response processing, pattern validation, and bounded file helpers for [`crate::GrepTool`].
 
-use oms_contracts::{
-    CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
+use oms_contracts::{RelativeResourcePath, ResourceHandleId};
+use oms_sdk::{
+    EpochSnapshot, HostFsGrepResponse, HostFsReadRequest, SdkError, ToolExecutionContext,
 };
-use oms_sdk::{HostFsGrepResponse, HostFsReadRequest, SdkError, ToolExecutionContext};
-use regex::{Regex, RegexBuilder};
 
 use crate::{
     MAX_READ_BYTES_CAP,
@@ -16,12 +15,6 @@ use crate::{
 
 /// Maximum pattern byte length accepted by `grep` (`CS-37`).
 const MAX_GREP_PATTERN_BYTES: usize = 4096;
-
-/// Compiled regex size ceiling (`CS-37`).
-const MAX_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
-
-/// Compiled regex DFA size ceiling (`CS-37`).
-const MAX_REGEX_DFA_SIZE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum bytes sniffed at file start to skip binary files during on-demand context reads.
 const BINARY_SNIFF_BYTES: usize = 8192;
@@ -41,6 +34,7 @@ pub(crate) struct RawMatch {
 pub(crate) struct SearchCollection {
     pub(crate) matches: Vec<RawMatch>,
     pub(crate) files_scanned: u64,
+    pub(crate) skipped_entries: u64,
     pub(crate) backend_truncated: bool,
     pub(crate) gitignore_hint: Option<String>,
     pub(crate) is_single_file_target: bool,
@@ -87,11 +81,7 @@ pub(crate) fn parse_grep_path_target(
     Ok((rel, ranges))
 }
 
-pub(crate) fn compile_grep_regex(
-    pattern: &str,
-    use_regex: bool,
-    case_insensitive: bool,
-) -> Result<Regex, SdkError> {
+pub(crate) fn validate_grep_pattern(pattern: &str) -> Result<(), SdkError> {
     if pattern.is_empty() {
         return Err(SdkError::InvalidArgument(
             "grep pattern must not be empty".into(),
@@ -103,26 +93,14 @@ pub(crate) fn compile_grep_regex(
             pattern.len()
         )));
     }
-    let source = if use_regex {
-        pattern.to_owned()
-    } else {
-        regex::escape(pattern)
-    };
-    RegexBuilder::new(&source)
-        .case_insensitive(case_insensitive)
-        .size_limit(MAX_REGEX_SIZE_BYTES)
-        .dfa_size_limit(MAX_REGEX_DFA_SIZE_BYTES)
-        .build()
-        .map_err(|error| {
-            SdkError::InvalidArgument(format!("invalid grep regex `{pattern}`: {error}"))
-        })
+    Ok(())
 }
 
 async fn probe_broker_gitignore_hint(
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     scope_dir: &RelativeResourcePath,
-    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+    epochs: EpochSnapshot,
 ) -> Result<Option<String>, SdkError> {
     let gitignore_rel = if scope_dir.is_root() {
         ".gitignore".to_owned()
@@ -139,9 +117,9 @@ async fn probe_broker_gitignore_hint(
             relative_path: gitignore_path,
             offset: 0,
             max_bytes: 4096,
-            lease_epoch: epochs.0,
-            policy_epoch: epochs.1,
-            capability_epoch: epochs.2,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
         })
         .await
     {
@@ -159,7 +137,7 @@ pub(crate) async fn fetch_full_utf8_via_broker(
     root_handle: &ResourceHandleId,
     relative_path: &RelativeResourcePath,
     max_file_bytes: usize,
-    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+    epochs: EpochSnapshot,
 ) -> Result<(Option<String>, usize), SdkError> {
     if max_file_bytes == 0 {
         return Ok((None, 0));
@@ -184,9 +162,9 @@ pub(crate) async fn fetch_full_utf8_via_broker(
                 relative_path: relative_path.clone(),
                 offset: raw_bytes.len() as u64,
                 max_bytes: chunk_cap,
-                lease_epoch: epochs.0,
-                policy_epoch: epochs.1,
-                capability_epoch: epochs.2,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await
         {
@@ -257,19 +235,14 @@ pub(crate) fn format_grep_row(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal broker grep post-processing helper passing invocation parameters directly"
-)]
 pub(crate) async fn process_broker_grep_response(
     resp: HostFsGrepResponse,
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     relative_path: &RelativeResourcePath,
-    compiled_regex: &Regex,
     filter_set: &GlobFilterSet,
     line_ranges: Option<&[LineRange]>,
-    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+    epochs: EpochSnapshot,
 ) -> Result<SearchCollection, SdkError> {
     let mut matches = Vec::new();
     for hit in resp.matches {
@@ -288,19 +261,12 @@ pub(crate) async fn process_broker_grep_response(
                 continue;
             }
         }
-        let column = hit.column.or_else(|| {
-            compiled_regex
-                .find(&hit.line_text)
-                .and_then(|found| u32::try_from(found.start()).ok())
-        });
         let (line_text, locally_truncated) = truncate_grep_line(&hit.line_text);
-        // Brokers also cap returned lines at `MAX_GREP_LINE_BYTES`; treat lines reaching the cap
-        // as potentially truncated fail-closed unless full file text later proves otherwise.
-        let line_truncated = locally_truncated || hit.line_text.len() >= MAX_GREP_LINE_BYTES;
+        let line_truncated = hit.line_truncated || locally_truncated;
         matches.push(RawMatch {
             relative_path: hit.relative_path,
             line_number: line_no,
-            column,
+            column: hit.column,
             line_text,
             line_truncated,
         });
@@ -320,6 +286,7 @@ pub(crate) async fn process_broker_grep_response(
     Ok(SearchCollection {
         matches,
         files_scanned: resp.files_scanned,
+        skipped_entries: resp.skipped_entries,
         backend_truncated: resp.truncated,
         gitignore_hint,
         is_single_file_target: is_single_file,
