@@ -20,16 +20,17 @@ use oms_contracts::{
     ToolInvocation, ToolOutput,
 };
 use oms_sdk::{
-    HostFsGrepRequest, SdkError, Tool, ToolExecutionContext, fs_grant::authorize_fs_grep,
+    EpochSnapshot, HostFsGrepRequest, SdkError, Tool, ToolExecutionContext,
+    fs_grant::authorize_fs_grep,
 };
 use serde::Deserialize;
 
 use crate::{
-    DEFAULT_ROOT_HANDLE, ReadFileObserver, extract_fencing_epochs,
+    DEFAULT_ROOT_HANDLE, format_skipped_entries_note,
     glob_filter::GlobFilterSet,
     grep_scan::{
-        RawMatch, compile_grep_regex, fetch_full_utf8_via_broker, format_grep_row,
-        parse_grep_path_target, process_broker_grep_response, truncate_grep_line,
+        RawMatch, fetch_full_utf8_via_broker, format_grep_row, parse_grep_path_target,
+        process_broker_grep_response, truncate_grep_line, validate_grep_pattern,
     },
     hashline::{compute_hashline_tag, format_hashline_header},
     read_selector::is_line_in_ranges,
@@ -75,6 +76,15 @@ const BROKER_GREP_FETCH_CAP: u32 = 2000;
 /// Fixed JSON serialization overhead estimate per match object in `details_json["matches"]`.
 const MATCH_JSON_OVERHEAD_BYTES: usize = 80;
 
+/// Complete LF-normalized file snapshot and matching content tag loaded for a grepped file (`CS-83`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepFileSnapshot {
+    /// Full LF-normalized file text for content-tag verification.
+    pub file_text: String,
+    /// Whole-file 4-hex XXH32 content tag computed from `file_text`.
+    pub file_hash: String,
+}
+
 /// Provenance record emitted by [`GrepTool`] for each file rendered in a search response so
 /// subsequent edit tools know which complete lines and content snapshot were already seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +93,8 @@ pub struct GrepProvenanceRecord {
     pub root_handle: ResourceHandleId,
     /// Validated relative path of the matched file.
     pub relative_path: RelativeResourcePath,
-    /// Full LF-normalized file text when available, for content-tag verification.
-    pub file_text: Option<String>,
-    /// Whole-file 4-hex XXH32 content tag when `file_text` was loaded.
-    pub file_hash: Option<String>,
+    /// Complete LF-normalized file text and matching whole-file content tag when loaded.
+    pub snapshot: Option<GrepFileSnapshot>,
     /// Sorted, deduplicated 1-based line numbers shown completely to the model (truncated lines
     /// are excluded so edit tools never accept replacements on partially seen lines).
     pub seen_lines: Vec<u32>,
@@ -136,7 +144,6 @@ struct DisplayRow {
 #[derive(Clone, Default)]
 pub struct GrepTool {
     provenance_recorder: Option<GrepProvenanceRecorder>,
-    read_observer: Option<ReadFileObserver>,
     default_hashline: bool,
 }
 
@@ -148,7 +155,6 @@ impl std::fmt::Debug for GrepTool {
                 "has_provenance_recorder",
                 &self.provenance_recorder.is_some(),
             )
-            .field("has_read_observer", &self.read_observer.is_some())
             .field("default_hashline", &self.default_hashline)
             .finish()
     }
@@ -159,7 +165,6 @@ impl GrepTool {
     pub fn new() -> Self {
         Self {
             provenance_recorder: None,
-            read_observer: None,
             default_hashline: true,
         }
     }
@@ -173,13 +178,6 @@ impl GrepTool {
     /// Attach a [`GrepProvenanceRecorder`] invoked for each file surfaced in `grep` output.
     pub fn with_provenance_recorder(mut self, recorder: GrepProvenanceRecorder) -> Self {
         self.provenance_recorder = Some(recorder);
-        self
-    }
-
-    /// Attach a [`ReadFileObserver`] notified with `(relative_path, full_lf_text, Some(&seen_lines))`
-    /// whenever full file text is available for matched files.
-    pub fn with_read_observer(mut self, observer: ReadFileObserver) -> Self {
-        self.read_observer = Some(observer);
         self
     }
 }
@@ -337,7 +335,7 @@ impl Tool for GrepTool {
         let (relative_path, line_ranges) = parse_grep_path_target(input.path.as_deref())?;
         let use_regex = input.regex.unwrap_or(true);
         let case_insensitive = input.case_insensitive.unwrap_or(false);
-        let compiled_regex = compile_grep_regex(&input.pattern, use_regex, case_insensitive)?;
+        validate_grep_pattern(&input.pattern)?;
 
         let filter_set = GlobFilterSet::parse(
             input.glob.as_deref(),
@@ -373,7 +371,7 @@ impl Tool for GrepTool {
             )));
         }
 
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
+        let epochs = EpochSnapshot::from_invocation(&invocation);
         let scope_display = if relative_path.is_root() {
             "."
         } else {
@@ -392,7 +390,6 @@ impl Tool for GrepTool {
             return Err(SdkError::Cancelled("grep cancelled before search".into()));
         }
 
-        let epochs = (lease_epoch, policy_epoch, capability_epoch);
         let resp = ctx
             .host_caps
             .fs_grep(HostFsGrepRequest {
@@ -404,9 +401,9 @@ impl Tool for GrepTool {
                 path_glob: filter_set.broker_grep_path_glob(),
                 max_matches: BROKER_GREP_FETCH_CAP,
                 max_file_bytes: Some(MAX_GREP_FILE_BYTES as u64),
-                lease_epoch,
-                policy_epoch,
-                capability_epoch,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await?;
 
@@ -415,7 +412,6 @@ impl Tool for GrepTool {
             &ctx,
             &root_handle,
             &relative_path,
-            &compiled_regex,
             &filter_set,
             line_ranges.as_deref(),
             epochs,
@@ -478,8 +474,22 @@ impl Tool for GrepTool {
                 msg_parts.push(format!(
                     "No more matches (offset {offset} is past {total_capped_matches} total match(es))."
                 ));
+                if collection.backend_truncated {
+                    msg_parts.push(
+                        "[Search truncated at backend match limit; narrow `path`, `glob`, or `pattern`]"
+                            .to_owned(),
+                    );
+                }
+            } else if collection.backend_truncated {
+                msg_parts.push(
+                    "No matches remained after local filtering, but the broker search stopped early at its match limit; matching lines may exist beyond the scan limit. Narrow `path`, `glob`, or `pattern`."
+                        .to_owned(),
+                );
             } else {
                 msg_parts.push("No matches found.".to_owned());
+            }
+            if collection.skipped_entries > 0 {
+                msg_parts.push(format_skipped_entries_note(collection.skipped_entries));
             }
             if let Some(ref hint) = collection.gitignore_hint {
                 msg_parts.push(hint.clone());
@@ -491,11 +501,12 @@ impl Tool for GrepTool {
                 "total_matches": total_capped_matches,
                 "file_count": 0,
                 "files_scanned": collection.files_scanned,
+                "skipped_entries": collection.skipped_entries,
                 "offset": offset,
                 "limit": limit,
-                "truncated": false,
+                "truncated": collection.backend_truncated,
                 "line_truncated": false,
-                "has_more": false,
+                "has_more": collection.backend_truncated,
                 "hashline": use_hashline,
                 "matches": [],
             });
@@ -517,8 +528,7 @@ impl Tool for GrepTool {
             });
         }
 
-        let need_file_text =
-            context_lines > 0 || self.provenance_recorder.is_some() || self.read_observer.is_some();
+        let need_file_text = context_lines > 0 || self.provenance_recorder.is_some();
         let mut loaded_file_text_bytes: usize = 0;
         let mut rendered_text_bytes: usize = 0;
         let mut rendered_json_bytes: usize = 0;
@@ -716,18 +726,21 @@ impl Tool for GrepTool {
                 .saturating_add(section_text.len());
             output_sections.push(section_text);
 
-            // Emit read-provenance callbacks strictly for the completely rendered lines of this file.
+            // Emit read-provenance callback strictly for the completely rendered lines of this file.
             if let Some(recorder) = &self.provenance_recorder {
+                let snapshot =
+                    full_text
+                        .zip(file_hash)
+                        .map(|(file_text, file_hash)| GrepFileSnapshot {
+                            file_text,
+                            file_hash,
+                        });
                 recorder(&GrepProvenanceRecord {
                     root_handle: root_handle.clone(),
                     relative_path: rel_path.clone(),
-                    file_text: full_text.clone(),
-                    file_hash,
-                    seen_lines: seen_lines.clone(),
+                    snapshot,
+                    seen_lines,
                 });
-            }
-            if let (Some(observer), Some(ref text_val)) = (&self.read_observer, &full_text) {
-                observer(rel_str, text_val, Some(&seen_lines));
             }
         }
 
@@ -771,6 +784,10 @@ impl Tool for GrepTool {
                 text.push_str("\n\n[Search truncated at backend match limit; narrow `path`, `glob`, or `pattern`]");
             }
         }
+        if collection.skipped_entries > 0 {
+            text.push_str("\n\n");
+            text.push_str(&format_skipped_entries_note(collection.skipped_entries));
+        }
 
         let truncated = has_more || !capped_files.is_empty() || any_line_truncated;
         let capped_file_list: Vec<String> = capped_files.into_iter().collect();
@@ -781,6 +798,7 @@ impl Tool for GrepTool {
             "total_matches": total_capped_matches,
             "file_count": rendered_file_count,
             "files_scanned": collection.files_scanned,
+            "skipped_entries": collection.skipped_entries,
             "offset": offset,
             "limit": limit,
             "max_matches_per_file": per_file_cap,

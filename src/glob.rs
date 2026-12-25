@@ -7,18 +7,18 @@ use std::cmp::Ordering;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilityEpoch, CapabilitySpec, ConflictFootprint, ContentBlock,
-    FsConstraints, LeaseEpoch, MountMode, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
-    SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
 use oms_sdk::{
-    HostFsEntryKind, HostFsGlobRequest, HostFsStatRequest, SdkError, Tool, ToolExecutionContext,
-    fs_grant::authorize_fs_glob,
+    EpochSnapshot, HostFsEntryKind, HostFsGlobRequest, HostFsStatRequest, SdkError, Tool,
+    ToolExecutionContext, fs_grant::authorize_fs_glob,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DEFAULT_ROOT_HANDLE, extract_fencing_epochs,
+    DEFAULT_ROOT_HANDLE, format_skipped_entries_note,
     glob_filter::{GlobFilterSet, has_hidden_component, strip_scope_prefix},
     resolve_root_handle, workspace_read,
 };
@@ -128,6 +128,7 @@ struct GlobSearchOutcome {
     entries: Vec<RankedGlobEntry>,
     truncation: Option<GlobTruncationReason>,
     ranked_by_mtime: bool,
+    skipped_entries: u64,
 }
 
 #[async_trait]
@@ -289,7 +290,7 @@ impl Tool for GlobTool {
             )));
         }
 
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
+        let epochs = EpochSnapshot::from_invocation(&invocation);
         let scope_display = if relative_path.is_root() {
             "."
         } else {
@@ -308,7 +309,6 @@ impl Tool for GlobTool {
             return Err(SdkError::Cancelled("glob cancelled before search".into()));
         }
 
-        let epochs = (lease_epoch, policy_epoch, capability_epoch);
         let broker_pattern = filter_set.broker_glob_pattern();
         let resp = ctx
             .host_caps
@@ -318,9 +318,9 @@ impl Tool for GlobTool {
                 pattern: broker_pattern,
                 max_results: BROKER_GLOB_FETCH_CAP,
                 include_hidden,
-                lease_epoch,
-                policy_epoch,
-                capability_epoch,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await?;
 
@@ -365,6 +365,7 @@ impl Tool for GlobTool {
             post_filter_matched,
             outcome.truncation,
             filter_set.has_exclusions(),
+            outcome.skipped_entries,
         );
 
         let entries_json: Vec<serde_json::Value> = outcome
@@ -394,6 +395,7 @@ impl Tool for GlobTool {
             "entry_count": returned_count,
             "total_matched": post_filter_matched,
             "truncated": truncated,
+            "skipped_entries": outcome.skipped_entries,
             "ranked_by_mtime": outcome.ranked_by_mtime,
             "entries": entries_json,
         });
@@ -418,21 +420,24 @@ fn format_glob_text(
     post_filter_matched: usize,
     truncation: Option<GlobTruncationReason>,
     has_exclusions: bool,
+    skipped_entries: u64,
 ) -> String {
     let returned_count = entries.len();
+    let skipped_note = (skipped_entries > 0).then(|| format_skipped_entries_note(skipped_entries));
+
     if entries.is_empty() {
-        return match truncation {
+        let base = match truncation {
             Some(GlobTruncationReason::BrokerTruncated) if has_exclusions => {
                 "No files matched after exclusions within the truncated broker scan; matching files may exist beyond the scan limit. Narrow `path` or `pattern`."
-                    .to_owned()
             }
             Some(GlobTruncationReason::BrokerTruncated) => {
                 "No files found matching pattern (partial scan truncated by broker limit; narrow `path` or `pattern`)."
-                    .to_owned()
             }
-            Some(GlobTruncationReason::MaxResults) | None => {
-                "No files found matching pattern".to_owned()
-            }
+            Some(GlobTruncationReason::MaxResults) | None => "No files found matching pattern",
+        };
+        return match skipped_note {
+            Some(note) => format!("{base}\n{note}"),
+            None => base.to_owned(),
         };
     }
 
@@ -461,6 +466,10 @@ fn format_glob_text(
         None => {}
     }
 
+    if let Some(note) = skipped_note {
+        lines.push(note);
+    }
+
     lines.join("\n")
 }
 
@@ -476,8 +485,9 @@ async fn run_broker_glob_postprocess(
     filter_set: &GlobFilterSet,
     include_hidden: bool,
     file_type: GlobFileType,
-    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+    epochs: EpochSnapshot,
 ) -> Result<GlobSearchOutcome, SdkError> {
+    let skipped_entries = resp.skipped_entries;
     let mut matched = Vec::new();
     for entry in resp.entries {
         if !file_type.matches_host_kind(entry.kind) {
@@ -516,9 +526,9 @@ async fn run_broker_glob_postprocess(
             .fs_stat(HostFsStatRequest {
                 root_handle: root_handle.clone(),
                 relative_path: entry.relative_path.clone(),
-                lease_epoch: epochs.0,
-                policy_epoch: epochs.1,
-                capability_epoch: epochs.2,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await
         {
@@ -540,6 +550,7 @@ async fn run_broker_glob_postprocess(
             .truncated
             .then_some(GlobTruncationReason::BrokerTruncated),
         ranked_by_mtime,
+        skipped_entries,
     })
 }
 

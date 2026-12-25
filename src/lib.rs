@@ -36,14 +36,11 @@ pub use glob::{DEFAULT_GLOB_MAX_RESULTS, GlobFileType, GlobTool, MAX_GLOB_RESULT
 pub use glob_filter::{GlobFilterSet, MAX_GLOB_PATTERN_BYTES, MAX_GLOB_PATTERNS_COUNT};
 pub use grep::{
     DEFAULT_GREP_LIMIT, DEFAULT_MULTI_FILE_MATCH_CAP, DEFAULT_SINGLE_FILE_MATCH_CAP,
-    GrepProvenanceRecord, GrepProvenanceRecorder, GrepTool, MAX_GREP_CONTEXT_LINES,
-    MAX_GREP_FILE_BYTES, MAX_GREP_LIMIT_CAP, MAX_GREP_LINE_BYTES, MAX_GREP_OUTPUT_BYTES,
-    MAX_GREP_TOTAL_FILE_TEXT_BYTES, MAX_PER_FILE_MATCH_CAP,
+    GrepFileSnapshot, GrepProvenanceRecord, GrepProvenanceRecorder, GrepTool,
+    MAX_GREP_CONTEXT_LINES, MAX_GREP_FILE_BYTES, MAX_GREP_LIMIT_CAP, MAX_GREP_LINE_BYTES,
+    MAX_GREP_OUTPUT_BYTES, MAX_GREP_TOTAL_FILE_TEXT_BYTES, MAX_PER_FILE_MATCH_CAP,
 };
-pub use hashline::{
-    StripHashlineResult, compute_hashline_tag, compute_line_hash_tag, find_read_truncation_marker,
-    format_hashline_line, is_read_truncation_notice, strip_hashline_prefixes,
-};
+pub use hashline::{compute_hashline_tag, compute_line_hash_tag, format_hashline_line};
 pub use image_read::{
     DEFAULT_MAX_IMAGE_READ_BYTES, ImageBlobRecorder, ImageDimensions, sniff_image_dimensions,
     sniff_raster_image_mime,
@@ -52,10 +49,7 @@ pub use list_dir::{DEFAULT_MAX_LIST_ENTRIES, ListDirTool, MAX_LIST_ENTRIES_CAP};
 pub use notebook::{
     NotebookCellType, NotebookError, NotebookProjection, is_notebook_path, notebook_to_cell_view,
 };
-use oms_contracts::{
-    CapabilityEpoch, ConflictFootprint, ContractSlot, LeaseEpoch, PolicyEpoch, ResourceHandleId,
-    ToolInvocation, TrustClass,
-};
+use oms_contracts::{ConflictFootprint, ContractSlot, ResourceHandleId, TrustClass};
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use read_file::{
@@ -119,6 +113,18 @@ pub(crate) fn resolve_root_handle(raw: Option<String>) -> Result<ResourceHandleI
     Ok(ResourceHandleId::new(handle)?)
 }
 
+/// Format a user-visible note when the capability broker skipped unreadable or restricted entries.
+pub(crate) fn format_skipped_entries_note(skipped_entries: u64) -> String {
+    let noun = if skipped_entries == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
+    format!(
+        "[Note: {skipped_entries} workspace {noun} could not be read or were skipped by the broker]"
+    )
+}
+
 /// Read tools read the workspace, so a later mutating call in the batch waits for them.
 #[expect(
     clippy::expect_used,
@@ -130,22 +136,5 @@ fn workspace_read() -> ConflictFootprint {
             ResourceHandleId::new(DEFAULT_ROOT_HANDLE).expect("static root handle must be valid"),
         ],
         ..ConflictFootprint::default()
-    }
-}
-
-fn extract_fencing_epochs(
-    invocation: &ToolInvocation,
-) -> (LeaseEpoch, PolicyEpoch, CapabilityEpoch) {
-    match &invocation.binding {
-        Some(binding) => (
-            binding.lease_epoch,
-            binding.policy_epoch,
-            binding.capability_epoch,
-        ),
-        None => (
-            LeaseEpoch::initial(),
-            PolicyEpoch::initial(),
-            CapabilityEpoch::initial(),
-        ),
     }
 }

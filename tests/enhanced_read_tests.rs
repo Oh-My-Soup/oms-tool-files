@@ -425,35 +425,47 @@ async fn read_file_suffix_fallback_declares_workspace_listing_and_only_suggests_
         other => panic!("expected NotFound with suggestions, got {other:?}"),
     }
 
-    // 3. Empty `granted_capabilities` MUST fail closed and never leak suffix suggestions (CS-34).
+    // 3. Empty `granted_capabilities` MUST fail closed immediately (`CS-34`).
     let mut empty_grant_inv =
         make_invocation_for_tool(&tool, serde_json::json!({ "path": "unique_mod.rs" }), 5);
     empty_grant_inv.granted_capabilities.clear();
     let empty_err = tool
         .execute(empty_grant_inv, make_ctx(proxy.clone()))
         .await
-        .expect_err("missing grant must not perform suffix lookup");
+        .expect_err("empty grant must fail closed before broker read or suffix lookup");
     match empty_err {
-        SdkError::NotFound(msg) => assert!(
+        SdkError::CapabilityDenied(msg) => assert!(
             !msg.contains("crates/deep/src/unique_mod.rs"),
             "empty grant leaked path: {msg}"
         ),
-        other => panic!("expected plain NotFound, got {other:?}"),
+        other => panic!("expected CapabilityDenied, got {other:?}"),
     }
 
-    // 4. Restricted subpath or broker extension denial never leaks restricted files.
+    // 4. Read grant without root `allow_list_dir` or restricted subpath never leaks restricted files.
     let mut scoped_inv =
         make_invocation_for_tool(&tool, serde_json::json!({ "path": "secret.txt" }), 5);
-    scoped_inv.granted_capabilities = vec![CapabilitySpec::FsRead {
-        root_handle: ResourceHandleId::new("workspace").unwrap(),
-        subpath: Some(RelativeResourcePath::parse("crates").unwrap()),
-        constraints: FsConstraints {
-            max_read_bytes: None,
-            allow_list_dir: true,
-            allow_subdirectories: true,
-            allowed_extensions: Vec::new(),
+    scoped_inv.granted_capabilities = vec![
+        CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace").unwrap(),
+            subpath: Some(RelativeResourcePath::parse("secret.txt").unwrap()),
+            constraints: FsConstraints {
+                max_read_bytes: Some(512 * 1024),
+                allow_list_dir: false,
+                allow_subdirectories: false,
+                allowed_extensions: Vec::new(),
+            },
         },
-    }];
+        CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace").unwrap(),
+            subpath: Some(RelativeResourcePath::parse("crates").unwrap()),
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+    ];
     let scoped_err = tool
         .execute(scoped_inv, make_ctx(proxy.clone()))
         .await
@@ -511,7 +523,7 @@ async fn read_file_suffix_fallback_declares_workspace_listing_and_only_suggests_
 #[tokio::test]
 async fn read_file_notebook_cell_view_omits_hashline_tag_and_does_not_notify_observer() {
     let mut proxy = EnhancedMockProxy::new(&["workspace"], 5);
-    let notebook_json = serde_json::json!({
+    let notebook_json = serde_json::to_string_pretty(&serde_json::json!({
         "cells": [
             {
                 "cell_type": "markdown",
@@ -536,9 +548,12 @@ async fn read_file_notebook_cell_view_omits_hashline_tag_and_does_not_notify_obs
         },
         "nbformat": 4,
         "nbformat_minor": 5
-    })
-    .to_string();
+    }))
+    .unwrap();
+    let conflict_notebook =
+        "{\n<<<<<<< HEAD\n\"nbformat\": 4\n=======\n\"nbformat\": 5\n>>>>>>> feature\n}\n";
     proxy.insert_text("notebooks/demo.ipynb", &notebook_json);
+    proxy.insert_text("notebooks/conflict.ipynb", conflict_notebook);
     let proxy = Arc::new(proxy);
 
     let observed = Arc::new(Mutex::new(Vec::<(String, Option<Vec<u32>>)>::new()));
@@ -600,6 +615,71 @@ async fn read_file_notebook_cell_view_omits_hashline_tag_and_does_not_notify_obs
     assert_eq!(text_of(&sliced), "# %% [markdown] cell:0\n# Analysis");
     assert!(observed.lock().unwrap().is_empty());
 
+    // Explicit `hashline: true` returns numbered JSON lines with `[PATH#TAG]` for `edit`
+    // AND notifies the edit observer.
+    let expected_tag = compute_hashline_tag(&notebook_json);
+    let hashline_json = tool
+        .execute(
+            make_invocation_for_tool(
+                &tool,
+                serde_json::json!({ "path": "notebooks/demo.ipynb", "hashline": true }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("ipynb with hashline: true must return numbered JSON with tag");
+    assert_eq!(hashline_json.details_json["format"], "hashline");
+    assert!(hashline_json.details_json.get("notebook").is_none());
+    assert_eq!(hashline_json.details_json["file_hash"], expected_tag);
+    assert!(
+        text_of(&hashline_json).starts_with(&format!("[notebooks/demo.ipynb#{expected_tag}]\n1:"))
+    );
+    assert_eq!(observed.lock().unwrap().len(), 1);
+
+    // `offset_line` + `limit_lines` slices the underlying JSON lines with `[PATH#TAG]`, never
+    // falling back to line 1 of the cell view.
+    let windowed_json = tool
+        .execute(
+            make_invocation_for_tool(
+                &tool,
+                serde_json::json!({
+                    "path": "notebooks/demo.ipynb",
+                    "offset_line": 4,
+                    "limit_lines": 3
+                }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("ipynb with offset_line/limit_lines must slice JSON lines");
+    assert_eq!(windowed_json.details_json["format"], "hashline");
+    assert!(windowed_json.details_json.get("notebook").is_none());
+    let win_text = text_of(&windowed_json);
+    assert!(win_text.starts_with(&format!("[notebooks/demo.ipynb#{expected_tag}]\n…\n4:")));
+    assert!(win_text.contains("\n5:"));
+    assert!(win_text.contains("\n6:"));
+    assert!(!win_text.contains("\n7:"));
+    assert_eq!(observed.lock().unwrap().len(), 2);
+
+    // `:conflicts` scans the underlying JSON file and reports conflict markers with tag.
+    let conflicts = tool
+        .execute(
+            make_invocation_for_tool(
+                &tool,
+                serde_json::json!({ "path": "notebooks/conflict.ipynb:conflicts" }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("ipynb :conflicts must scan underlying JSON");
+    assert_eq!(conflicts.details_json["format"], "conflicts");
+    assert_eq!(conflicts.details_json["conflict_count"], 1);
+    assert!(text_of(&conflicts).contains("<<<<<<< HEAD"));
+    assert_eq!(observed.lock().unwrap().len(), 3);
+
     // `:raw` returns the real JSON file verbatim with its true file_hash AND notifies observer.
     let raw = tool
         .execute(
@@ -614,11 +694,8 @@ async fn read_file_notebook_cell_view_omits_hashline_tag_and_does_not_notify_obs
         .expect("ipynb :raw must return raw json");
     assert_eq!(text_of(&raw), notebook_json);
     assert!(raw.details_json.get("notebook").is_none());
-    assert_eq!(
-        raw.details_json["file_hash"],
-        compute_hashline_tag(&notebook_json)
-    );
-    assert_eq!(observed.lock().unwrap().len(), 1);
+    assert_eq!(raw.details_json["file_hash"], expected_tag);
+    assert_eq!(observed.lock().unwrap().len(), 4);
 }
 
 fn sample_png_bytes() -> Vec<u8> {
@@ -913,7 +990,7 @@ async fn read_file_dispatches_registered_internal_uri_schemes_and_omits_unregist
 #[test]
 fn read_list_glob_grep_invocation_footprints_and_capabilities_align_on_workspace() {
     let read_args = serde_json::json!({ "path": "src/a.rs:10-20" });
-    let list_args = serde_json::json!({ "root_handle": "workspace", "path": "src" });
+    let list_args = serde_json::json!({ "path": "src" });
 
     let read_fp = ReadFileTool.invocation_footprint(&read_args).unwrap();
     let obs_read_fp = ObservableReadFileTool::new()
@@ -1061,7 +1138,8 @@ async fn read_file_whole_file_truncation_updates_bytes_read_and_observer_lines()
     assert_eq!(fake_img_trunc.details_json["truncated"], true);
     assert_eq!(fake_img_trunc.details_json["bytes_read"], 12);
 
-    // Truncated notebook cell view does NOT call the edit observer.
+    // Truncated notebook cell view cuts cleanly on a line boundary, appends an explicit notice
+    // pointing to `hashline: true`, and does NOT call the edit observer.
     let nb_trunc = tool
         .execute(
             make_invocation_for_tool(
@@ -1074,11 +1152,21 @@ async fn read_file_whole_file_truncation_updates_bytes_read_and_observer_lines()
         .await
         .expect("truncated notebook read must succeed");
     assert_eq!(nb_trunc.details_json["truncated"], true);
-    assert_eq!(
-        nb_trunc.details_json["bytes_read"],
-        text_of(&nb_trunc).len() as u64
+    let nb_text = text_of(&nb_trunc);
+    assert!(
+        nb_text.starts_with("# %% [code] cell:0\n… (notebook cell view truncated"),
+        "expected line-boundary cut with truncation notice, got: {nb_text:?}"
     );
-    assert!(nb_trunc.details_json["bytes_read"].as_u64().unwrap() <= 23);
+    assert!(
+        nb_text.contains("hashline: true"),
+        "notice must guide caller to hashline: true for editing: {nb_text:?}"
+    );
+    assert!(
+        nb_text.len() <= 23 + 256,
+        "truncated notebook view + notice exceeded bound: {}",
+        nb_text.len()
+    );
+    assert_eq!(nb_trunc.details_json["bytes_read"], nb_text.len() as u64);
 
     let seen = observed.lock().unwrap();
     assert_eq!(seen.len(), 2);

@@ -3,12 +3,13 @@
 use std::{string::FromUtf8Error, sync::Arc};
 
 use oms_contracts::{
-    BlobRef, CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, LeaseEpoch, PolicyEpoch,
-    RelativeResourcePath, ResourceHandleId, ToolArtifact, ToolInvocation, ToolOutput,
+    BlobRef, CapabilitySpec, ContentBlock, ContentDigest, RelativeResourcePath, ResourceHandleId,
+    ToolArtifact, ToolInvocation, ToolOutput,
 };
 use oms_provider_support::media::AllowedImageMime;
 use oms_sdk::{
-    HostFsEntryKind, HostFsGlobRequest, HostFsReadRequest, SdkError, ToolExecutionContext,
+    EpochSnapshot, HostFsEntryKind, HostFsGlobRequest, HostFsReadRequest, SdkError,
+    ToolExecutionContext,
     fs_grant::{authorize_fs_glob, authorize_fs_read},
 };
 
@@ -21,7 +22,8 @@ use crate::{
     },
     image_read::{ImageBlobRecorder, sniff_image_dimensions},
     read_selector::{
-        ParsedReadSelector, ResolvedReadSelector, format_conflicts_view, scan_conflict_blocks,
+        LineRange, ParsedReadSelector, ResolvedReadSelector, format_conflicts_view,
+        scan_conflict_blocks,
     },
     uri_resolver::{InternalUriResolver, ParsedInternalUri, ResolvedInternalContent},
 };
@@ -67,12 +69,180 @@ pub(crate) fn complete_displayed_lines_in_prefix(lf_full: &str, truncated_raw: &
     (1..=count_u32).collect()
 }
 
+/// Format a read-only notebook cell view within `max_bytes`, cutting only on line boundaries
+/// and appending an explicit truncation notice when content is omitted.
+pub(crate) fn format_notebook_cell_view_bounded(
+    lf_text: &str,
+    ranges: Option<&[LineRange]>,
+    max_bytes: usize,
+) -> (String, bool) {
+    let (mut rendered, cut) = if let Some(selected) = ranges {
+        let (text, _, was_cut) = format_raw_ranges(lf_text, selected, max_bytes);
+        (text, was_cut)
+    } else if lf_text.len() <= max_bytes {
+        (lf_text.to_owned(), false)
+    } else {
+        let mut out = String::new();
+        let mut left = max_bytes;
+        let mut was_cut = false;
+        for line in lf_text.lines() {
+            let row_start = out.len();
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+            let row_len = out.len().saturating_sub(row_start);
+            let Some(rest) = left.checked_sub(row_len) else {
+                out.truncate(row_start);
+                was_cut = true;
+                break;
+            };
+            left = rest;
+        }
+        (out, was_cut)
+    };
+
+    if cut {
+        let notice = if rendered.is_empty() {
+            "… (notebook cell view truncated: line exceeds `max_bytes`; pass `hashline: true` with `offset_line`/`limit_lines` to read numbered JSON lines with `[PATH#TAG]` for `edit`)"
+        } else {
+            "\n… (notebook cell view truncated at `max_bytes`; pass `hashline: true` with `offset_line`/`limit_lines` to read numbered JSON lines with `[PATH#TAG]` for `edit`)"
+        };
+        rendered.push_str(notice);
+    }
+
+    (rendered, cut)
+}
+
+/// Output of rendering a resolved read selector against complete UTF-8 text.
+pub(crate) struct RenderedTextSelection {
+    pub(crate) text: String,
+    pub(crate) format_label: &'static str,
+    pub(crate) truncated: bool,
+    pub(crate) bytes_read_override: Option<u64>,
+    pub(crate) displayed_lines: Option<Vec<u32>>,
+    pub(crate) conflict_blocks_json: Option<Vec<serde_json::Value>>,
+}
+
+/// Shared selector rendering options for both filesystem and internal URI text reads (`CS-85`).
+#[derive(Clone, Copy)]
+pub(crate) struct TextRenderOptions {
+    pub(crate) wants_hashline: bool,
+    pub(crate) offset_line: Option<u32>,
+    pub(crate) limit_lines: Option<u32>,
+    pub(crate) max_len: usize,
+}
+
+/// Render a [`ResolvedReadSelector`] against complete UTF-8 text (`raw_text` and its
+/// LF-normalized form `lf_text`), returning formatted text plus observer/metadata outputs.
+pub(crate) fn render_resolved_text_selection(
+    display_path: &str,
+    tag: &str,
+    raw_text: String,
+    lf_text: &str,
+    resolved_selector: ResolvedReadSelector,
+    opts: TextRenderOptions,
+) -> RenderedTextSelection {
+    match resolved_selector {
+        ResolvedReadSelector::Conflicts => {
+            let blocks = scan_conflict_blocks(lf_text);
+            let conflicts_json = blocks
+                .iter()
+                .enumerate()
+                .map(|(idx, block)| {
+                    serde_json::json!({
+                        "index": idx.saturating_add(1),
+                        "start_line": block.start_line,
+                        "separator_line": block.separator_line,
+                        "end_line": block.end_line,
+                        "ours_label": block.ours_label,
+                        "theirs_label": block.theirs_label,
+                    })
+                })
+                .collect();
+            let (text, displayed, truncated) =
+                format_conflicts_view(display_path, tag, lf_text, &blocks, opts.max_len);
+            RenderedTextSelection {
+                text,
+                format_label: "conflicts",
+                truncated,
+                bytes_read_override: None,
+                displayed_lines: Some(displayed),
+                conflict_blocks_json: Some(conflicts_json),
+            }
+        }
+        ResolvedReadSelector::Lines { ranges, raw } => {
+            if raw || !opts.wants_hashline {
+                let (text, displayed, truncated) =
+                    format_raw_ranges(lf_text, &ranges, opts.max_len);
+                RenderedTextSelection {
+                    text,
+                    format_label: "raw",
+                    truncated,
+                    bytes_read_override: None,
+                    displayed_lines: Some(displayed),
+                    conflict_blocks_json: None,
+                }
+            } else {
+                let window =
+                    format_hashline_ranges(display_path, tag, lf_text, &ranges, opts.max_len);
+                RenderedTextSelection {
+                    text: window.text,
+                    format_label: "hashline",
+                    truncated: window.is_cut,
+                    bytes_read_override: None,
+                    displayed_lines: window.displayed,
+                    conflict_blocks_json: None,
+                }
+            }
+        }
+        ResolvedReadSelector::Raw => render_raw_whole_text(raw_text, lf_text, opts.max_len),
+        ResolvedReadSelector::WholeFile => {
+            if opts.wants_hashline {
+                let window = format_hashline_window(
+                    display_path,
+                    tag,
+                    lf_text,
+                    opts.offset_line,
+                    opts.limit_lines,
+                    opts.max_len,
+                );
+                RenderedTextSelection {
+                    text: window.text,
+                    format_label: "hashline",
+                    truncated: window.is_cut,
+                    bytes_read_override: None,
+                    displayed_lines: window.displayed,
+                    conflict_blocks_json: None,
+                }
+            } else {
+                render_raw_whole_text(raw_text, lf_text, opts.max_len)
+            }
+        }
+    }
+}
+
+fn render_raw_whole_text(raw_text: String, lf_text: &str, max_len: usize) -> RenderedTextSelection {
+    let mut truncated = false;
+    let out = truncate_utf8_to_max_bytes(raw_text, max_len, &mut truncated);
+    let bytes_read_override = truncated.then_some(out.len() as u64);
+    let displayed_lines = truncated.then(|| complete_displayed_lines_in_prefix(lf_text, &out));
+    RenderedTextSelection {
+        text: out,
+        format_label: "raw",
+        truncated,
+        bytes_read_override,
+        displayed_lines,
+        conflict_blocks_json: None,
+    }
+}
+
 pub(crate) async fn find_suffix_match_candidates(
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     missing_path: &RelativeResourcePath,
     granted_capabilities: &[CapabilitySpec],
-    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+    epochs: EpochSnapshot,
 ) -> Result<Vec<String>, SdkError> {
     // Fail closed (`CS-34`): require an explicit recursive root glob grant; empty grants never bypass.
     if !authorize_fs_glob(
@@ -97,9 +267,9 @@ pub(crate) async fn find_suffix_match_candidates(
             pattern: glob_pattern,
             max_results: MAX_FUZZY_SUFFIX_CANDIDATES.saturating_add(1),
             include_hidden: false,
-            lease_epoch: epochs.0,
-            policy_epoch: epochs.1,
-            capability_epoch: epochs.2,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
         })
         .await;
 
@@ -135,9 +305,9 @@ pub(crate) async fn find_suffix_match_candidates(
                 relative_path: cand_path,
                 offset: 0,
                 max_bytes: 1,
-                lease_epoch: epochs.0,
-                policy_epoch: epochs.1,
-                capability_epoch: epochs.2,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await
         {
@@ -335,83 +505,21 @@ pub(crate) async fn execute_internal_uri_read(
             let total_lines = u32::try_from(lf_text.lines().count()).unwrap_or(u32::MAX);
             let resolved_selector = selector.resolve_tail(total_lines);
 
-            let mut truncated = false;
-            let format_label;
-            let mut conflict_blocks_json: Option<Vec<serde_json::Value>> = None;
+            let rendered = render_resolved_text_selection(
+                &resource.display_path,
+                &tag,
+                raw_text,
+                &lf_text,
+                resolved_selector,
+                TextRenderOptions {
+                    wants_hashline: options.wants_hashline,
+                    offset_line: options.offset_line,
+                    limit_lines: options.limit_lines,
+                    max_len: options.max_len,
+                },
+            );
 
-            let text = match resolved_selector {
-                ResolvedReadSelector::Conflicts => {
-                    format_label = "conflicts";
-                    let blocks = scan_conflict_blocks(&lf_text);
-                    conflict_blocks_json = Some(
-                        blocks
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, block)| {
-                                serde_json::json!({
-                                    "index": idx.saturating_add(1),
-                                    "start_line": block.start_line,
-                                    "separator_line": block.separator_line,
-                                    "end_line": block.end_line,
-                                })
-                            })
-                            .collect(),
-                    );
-                    let (rendered, _, cut) = format_conflicts_view(
-                        &resource.display_path,
-                        &tag,
-                        &lf_text,
-                        &blocks,
-                        options.max_len,
-                    );
-                    truncated = cut;
-                    rendered
-                }
-                ResolvedReadSelector::Lines { ranges, raw } => {
-                    if raw || !options.wants_hashline {
-                        format_label = "raw";
-                        let (rendered, _, cut) =
-                            format_raw_ranges(&lf_text, &ranges, options.max_len);
-                        truncated = cut;
-                        rendered
-                    } else {
-                        format_label = "hashline";
-                        let window = format_hashline_ranges(
-                            &resource.display_path,
-                            &tag,
-                            &lf_text,
-                            &ranges,
-                            options.max_len,
-                        );
-                        truncated = window.is_cut;
-                        window.text
-                    }
-                }
-                ResolvedReadSelector::Raw => {
-                    format_label = "raw";
-                    truncate_utf8_to_max_bytes(raw_text, options.max_len, &mut truncated)
-                }
-                ResolvedReadSelector::None => {
-                    if options.wants_hashline {
-                        format_label = "hashline";
-                        let window = format_hashline_window(
-                            &resource.display_path,
-                            &tag,
-                            &lf_text,
-                            options.offset_line,
-                            options.limit_lines,
-                            options.max_len,
-                        );
-                        truncated = window.is_cut;
-                        window.text
-                    } else {
-                        format_label = "raw";
-                        truncate_utf8_to_max_bytes(raw_text, options.max_len, &mut truncated)
-                    }
-                }
-            };
-
-            let bytes_read = text.len() as u64;
+            let bytes_read = rendered.text.len() as u64;
             let mut details_json = serde_json::json!({
                 "path": resource.display_path,
                 "uri": parsed_uri.canonical_uri,
@@ -419,14 +527,14 @@ pub(crate) async fn execute_internal_uri_read(
                 "media_type": resource.media_type.unwrap_or_else(|| "text/plain".to_owned()),
                 "bytes_read": bytes_read,
                 "total_size_bytes": total_size,
-                "truncated": truncated,
+                "truncated": rendered.truncated,
                 "encoding": "utf-8",
                 "offset": 0,
-                "format": format_label,
+                "format": rendered.format_label,
                 "file_hash": tag,
             });
             if let (Some(conflicts), Some(map)) =
-                (conflict_blocks_json, details_json.as_object_mut())
+                (rendered.conflict_blocks_json, details_json.as_object_mut())
             {
                 map.insert(
                     "conflict_count".to_owned(),
@@ -437,7 +545,9 @@ pub(crate) async fn execute_internal_uri_read(
             merge_metadata(&mut details_json, resource.metadata);
 
             Ok(ToolOutput {
-                content_blocks: vec![ContentBlock::Text { text }],
+                content_blocks: vec![ContentBlock::Text {
+                    text: rendered.text,
+                }],
                 details_json,
                 is_error: false,
                 artifacts: Vec::new(),
@@ -478,31 +588,53 @@ fn merge_metadata(target: &mut serde_json::Value, extra: serde_json::Value) {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal broker chunking helper")]
+/// How much of a workspace file `read_file_chunks` should load through the broker (`CS-83`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadExtent {
+    /// Load a single bounded chunk (`max_bytes`) starting at `offset`.
+    SingleChunk,
+    /// Load up to `max_whole_bytes`, falling back to a single truncated chunk if oversized.
+    BestEffortWholeFile { max_whole_bytes: usize },
+    /// Require the entire file up to `max_whole_bytes`, failing with `InvalidArgument` if oversized.
+    RequiredWholeFile { max_whole_bytes: usize },
+    /// Require the entire image payload up to `max_image_bytes`, failing if oversized.
+    ImageFile { max_image_bytes: usize },
+}
+
+impl ReadExtent {
+    const fn whole_cap(self) -> Option<usize> {
+        match self {
+            Self::SingleChunk => None,
+            Self::BestEffortWholeFile { max_whole_bytes }
+            | Self::RequiredWholeFile { max_whole_bytes } => Some(max_whole_bytes),
+            Self::ImageFile { max_image_bytes } => Some(max_image_bytes),
+        }
+    }
+}
+
 pub(crate) async fn read_file_chunks(
     ctx: &ToolExecutionContext,
     root_handle: &ResourceHandleId,
     relative_path: &RelativeResourcePath,
     offset: u64,
     max_bytes: u32,
-    read_whole: bool,
-    must_have_whole: bool,
-    is_image_candidate: bool,
-    whole_cap: usize,
-    epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
+    extent: ReadExtent,
+    epochs: EpochSnapshot,
 ) -> Result<(Vec<u8>, bool, u64), SdkError> {
     let max_len = max_bytes as usize;
+    let whole_cap = extent.whole_cap();
     let mut raw_bytes = Vec::new();
     let truncated;
     let total_size;
 
     loop {
-        let chunk_cap = if read_whole {
-            let remaining = whole_cap.saturating_sub(raw_bytes.len());
-            u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
-                .unwrap_or(MAX_READ_BYTES_CAP)
-        } else {
-            max_bytes
+        let chunk_cap = match whole_cap {
+            Some(cap) => {
+                let remaining = cap.saturating_sub(raw_bytes.len());
+                u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
+                    .unwrap_or(MAX_READ_BYTES_CAP)
+            }
+            None => max_bytes,
         };
         let resp = ctx
             .host_caps
@@ -511,38 +643,41 @@ pub(crate) async fn read_file_chunks(
                 relative_path: relative_path.clone(),
                 offset: offset.saturating_add(raw_bytes.len() as u64),
                 max_bytes: chunk_cap,
-                lease_epoch: epochs.0,
-                policy_epoch: epochs.1,
-                capability_epoch: epochs.2,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await?;
         let is_empty_chunk = resp.content.is_empty();
         raw_bytes.extend_from_slice(&resp.content);
 
-        if !read_whole {
+        let Some(cap) = whole_cap else {
             truncated = !resp.eof;
             total_size = resp.total_size;
             break;
-        }
-        let exceeds_limit = usize::try_from(resp.total_size)
-            .map_or(true, |total| total > whole_cap)
-            || raw_bytes.len() > whole_cap;
+        };
+        let exceeds_limit = usize::try_from(resp.total_size).map_or(true, |total| total > cap)
+            || raw_bytes.len() > cap;
         if exceeds_limit {
-            if is_image_candidate {
-                return Err(SdkError::InvalidArgument(format!(
-                    "image file `{}` ({} bytes) exceeds maximum image read size ({whole_cap} bytes)",
-                    relative_path.as_str(),
-                    resp.total_size
-                )));
+            match extent {
+                ReadExtent::ImageFile { .. } => {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "image file `{}` ({} bytes) exceeds maximum image read size ({cap} bytes)",
+                        relative_path.as_str(),
+                        resp.total_size
+                    )));
+                }
+                ReadExtent::RequiredWholeFile { .. } => {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "file `{}` ({} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
+                        relative_path.as_str(),
+                        resp.total_size
+                    )));
+                }
+                ReadExtent::BestEffortWholeFile { .. } | ReadExtent::SingleChunk => {
+                    raw_bytes.truncate(max_len);
+                }
             }
-            if must_have_whole {
-                return Err(SdkError::InvalidArgument(format!(
-                    "file `{}` ({} bytes) exceeds maximum hashline read size ({MAX_HASHLINE_FILE_BYTES} bytes); pass `hashline: false` with byte `offset`/`max_bytes` to inspect raw chunks",
-                    relative_path.as_str(),
-                    resp.total_size
-                )));
-            }
-            raw_bytes.truncate(max_len);
         }
         if exceeds_limit || resp.eof || is_empty_chunk {
             truncated = (raw_bytes.len() as u64) < resp.total_size;
