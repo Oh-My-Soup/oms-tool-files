@@ -27,6 +27,7 @@ use oms_sdk::{
     HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse, HostFsListRequest,
     HostFsListResponse, HostFsReadRequest, HostFsReadResponse, HostFsStatRequest,
     HostFsStatResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
+    fs_grant::{authorize_fs_glob, authorize_fs_list, authorize_fs_read, authorize_fs_stat},
 };
 use oms_tool_files::{
     BrokeredWorkspaceTreeRequest, DEFAULT_ROOT_HANDLE, TreeMetadataMode, TreeRenderStyle,
@@ -1102,15 +1103,63 @@ async fn workspace_tree_tool_brokered_glob_and_stat_ranking_and_list_only_fallba
     assert!(rendered.contains("src/"));
     assert!(rendered.contains("hot.rs"));
     assert!(rendered.contains("docs/"));
+    assert!(rendered.contains("─ a/"));
+    assert!(rendered.contains("─ b/"));
+    assert!(!rendered.contains("─ c/"));
     assert!(!rendered.contains("target/"));
     assert!(!rendered.contains("node_modules"));
     assert!(!rendered.contains("too_deep.rs"));
     assert!(rendered.contains("max_depth=3"));
 
+    // Depth-limited ancestor `src/a/b` must be synthesized and marked `depth_limited`, while
+    // `src/a` is synthesized as a non-depth-limited intermediate directory and `src/a/b/c` is absent.
+    let entries_json = out.details_json["entries"].as_array().unwrap();
+    let dir_a = entries_json
+        .iter()
+        .find(|entry| entry["path"] == "src/a")
+        .expect("src/a must be synthesized");
+    assert_eq!(dir_a["kind"], "directory");
+    assert_eq!(dir_a["depth_limited"], false);
+    let dir_b = entries_json
+        .iter()
+        .find(|entry| entry["path"] == "src/a/b")
+        .expect("src/a/b must be synthesized");
+    assert_eq!(dir_b["kind"], "directory");
+    assert_eq!(dir_b["depth_limited"], true);
+    assert!(
+        !entries_json
+            .iter()
+            .any(|entry| entry["path"] == "src/a/b/c"),
+        "depth-4 dir src/a/b/c must not appear at max_depth=3"
+    );
+
     // `src/` must appear before `docs/` due to propagated mtime from `src/core/hot.rs`.
     assert!(rendered.find("src/").unwrap() < rendered.find("docs/").unwrap());
     assert_eq!(out.details_json["ranked_by_mtime"], true);
     assert_eq!(out.details_json["truncated"], true);
+
+    // A file-only glob broker at `max_depth: 2` must still synthesize depth-2 directories (`src/a`,
+    // `src/core`) and their `src/` parent rather than returning an empty subtree.
+    let depth_two_out = WorkspaceTreeTool::new()
+        .execute(
+            make_invocation(serde_json::json!({ "max_depth": 2 }), 5),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .expect("file-only glob broker at max_depth=2 must succeed");
+    let depth_two_entries = depth_two_out.details_json["entries"].as_array().unwrap();
+    assert!(
+        depth_two_entries
+            .iter()
+            .any(|entry| entry["path"] == "src/a" && entry["depth_limited"] == true),
+        "expected synthesized depth-limited src/a in {depth_two_entries:?}"
+    );
+    assert!(
+        depth_two_entries
+            .iter()
+            .any(|entry| entry["path"] == "src/core" && entry["depth_limited"] == true),
+        "expected synthesized depth-limited src/core in {depth_two_entries:?}"
+    );
 
     // Brokered `fs_glob` rejects `respect_gitignore: false` fail-closed.
     let gitignore_err = WorkspaceTreeTool::new()
@@ -1580,4 +1629,633 @@ async fn workspace_tree_distinguishes_sort_modes_scopes_nested_gitignore_and_san
         build_workspace_tree_scoped(&safe_dir, &file_rel, &WorkspaceTreeConfig::default())
             .expect_err("scoping tree to a regular file must fail closed");
     assert!(matches!(file_err, SdkError::InvalidArgument(_)));
+}
+
+/// Strict grant-enforcing broker backed by `ConfinedRoot` that checks every callback against
+/// `oms_sdk::fs_grant` and counts `fs_glob` and subdirectory `fs_list` calls.
+struct StrictGrantTreeBroker {
+    allowed_root: ResourceHandleId,
+    expected_lease: LeaseEpoch,
+    confined_root: ConfinedRoot,
+    grants: Vec<CapabilitySpec>,
+    glob_calls: AtomicU64,
+    subdir_list_calls: AtomicU64,
+}
+
+impl StrictGrantTreeBroker {
+    fn new(allowed_root: &str, lease: u64, root_path: &Path, grants: Vec<CapabilitySpec>) -> Self {
+        Self {
+            allowed_root: ResourceHandleId::new(allowed_root).unwrap(),
+            expected_lease: LeaseEpoch::new(lease),
+            confined_root: ConfinedRoot::open(root_path).unwrap(),
+            grants,
+            glob_calls: AtomicU64::new(0),
+            subdir_list_calls: AtomicU64::new(0),
+        }
+    }
+
+    fn check_epochs(&self, root: &ResourceHandleId, lease: LeaseEpoch) -> Result<(), SdkError> {
+        if root != &self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if lease != self.expected_lease {
+            return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for StrictGrantTreeBroker {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.check_epochs(&req.root_handle, req.lease_epoch)?;
+        if !authorize_fs_read(
+            &self.grants,
+            &req.root_handle,
+            &req.relative_path,
+            u64::from(req.max_bytes),
+        ) {
+            return Err(SdkError::CapabilityDenied("fs_read denied by grant".into()));
+        }
+        let bounded = self
+            .confined_root
+            .read_file_bounded(req.relative_path.as_str(), req.max_bytes as usize)
+            .map_err(ConfinedListReadBroker::map_err)?;
+        Ok(HostFsReadResponse {
+            content: bounded.bytes,
+            eof: !bounded.truncated,
+            total_size: bounded.total_size_bytes,
+        })
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        self.check_epochs(&req.root_handle, req.lease_epoch)?;
+        if !req.relative_path.is_root() {
+            self.subdir_list_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        if !authorize_fs_list(&self.grants, &req.root_handle, &req.relative_path) {
+            return Err(SdkError::CapabilityDenied("fs_list denied by grant".into()));
+        }
+        let page = self
+            .confined_root
+            .list_dir_page_bounded(req.relative_path.as_str(), req.max_entries as usize)
+            .map_err(ConfinedListReadBroker::map_err)?;
+        Ok(HostFsListResponse {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|entry| HostFsDirEntry {
+                    name: entry.name,
+                    is_dir: entry.kind == EntryKind::Directory,
+                    byte_size: entry.size_bytes.unwrap_or(0),
+                })
+                .collect(),
+            truncated: page.truncated,
+        })
+    }
+
+    async fn fs_stat(&self, req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        self.check_epochs(&req.root_handle, req.lease_epoch)?;
+        if !authorize_fs_stat(&self.grants, &req.root_handle, &req.relative_path) {
+            return Err(SdkError::CapabilityDenied("fs_stat denied by grant".into()));
+        }
+        let info = self
+            .confined_root
+            .stat_entry(req.relative_path.as_str())
+            .map_err(ConfinedListReadBroker::map_err)?;
+        let kind = match info.kind {
+            EntryKind::File => HostFsEntryKind::File,
+            EntryKind::Directory => HostFsEntryKind::Directory,
+            EntryKind::Symlink => HostFsEntryKind::Symlink,
+            EntryKind::Other => HostFsEntryKind::Other,
+        };
+        Ok(HostFsStatResponse {
+            exists: true,
+            kind: Some(kind),
+            byte_size: info.size_bytes.unwrap_or(0),
+            readonly: false,
+            modified_unix_ms: Some(1_735_787_040_000),
+        })
+    }
+
+    async fn fs_glob(&self, req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        self.check_epochs(&req.root_handle, req.lease_epoch)?;
+        self.glob_calls.fetch_add(1, Ordering::Relaxed);
+        let recursive = req.pattern.contains("**") || req.pattern.contains('/');
+        if !authorize_fs_glob(
+            &self.grants,
+            &req.root_handle,
+            &req.relative_path,
+            recursive,
+        ) {
+            return Err(SdkError::CapabilityDenied("fs_glob denied by grant".into()));
+        }
+        Ok(HostFsGlobResponse {
+            entries: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn workspace_tree_shallow_brokered_calls_honor_non_recursive_grants_without_glob() {
+    let dir = TempWorkspace::new("shallow-grant-alignment");
+    fs::create_dir_all(dir.path().join("deep_dir/nested/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("empty_dir")).unwrap();
+    fs::write(dir.path().join("deep_dir/nested/sub/leaf.rs"), "leaf").unwrap();
+    fs::write(dir.path().join("z_top.rs"), "pub fn top() {}\n").unwrap();
+
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+    let broker_only_tool = WorkspaceTreeTool::new();
+    let fallback_tool = WorkspaceTreeTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let direct_tool = WorkspaceTreeTool::new().with_direct_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+
+    // 1. Both `max_depth: 0` and `max_depth: 1` MUST succeed against the exact capability declared
+    //    by `invocation_capabilities` (`allow_subdirectories: false`) with ZERO `fs_glob` calls
+    //    and ZERO subdirectory `fs_list` calls across every execution mode.
+    for depth in [0_usize, 1] {
+        let args = serde_json::json!({ "max_depth": depth });
+        let declared_grants = broker_only_tool.invocation_capabilities(&args).unwrap();
+
+        for tool in [&broker_only_tool, &fallback_tool, &direct_tool] {
+            let strict_broker = Arc::new(StrictGrantTreeBroker::new(
+                "workspace",
+                11,
+                dir.path(),
+                declared_grants.clone(),
+            ));
+            let mut invocation = make_invocation(args.clone(), 11);
+            invocation.granted_capabilities.clone_from(&declared_grants);
+
+            let out = tool
+                .execute(invocation, make_ctx(strict_broker.clone()))
+                .await
+                .expect("shallow tree must succeed under its own declared capabilities");
+
+            assert_eq!(
+                strict_broker.glob_calls.load(Ordering::Relaxed),
+                0,
+                "max_depth={depth} must never trigger recursive fs_glob"
+            );
+            assert_eq!(
+                strict_broker.subdir_list_calls.load(Ordering::Relaxed),
+                0,
+                "max_depth={depth} must never list subdirectories"
+            );
+            if depth == 0 {
+                assert_eq!(out.details_json["total_entries"], 0);
+                assert_eq!(out.details_json["truncated"], true);
+            } else {
+                let text = text_of(&out);
+                assert!(text.contains("z_top.rs"));
+                assert!(text.contains("deep_dir/"));
+                assert!(text.contains("empty_dir/"));
+                assert!(!text.contains("leaf.rs"));
+                assert_eq!(out.details_json["truncated"], true);
+            }
+        }
+    }
+
+    // 2. Scoped `max_depth: 1` under `path: "deep_dir"` succeeds under its own declared scoped
+    //    non-recursive capability and fails closed under a root-only non-recursive grant.
+    let scoped_args = serde_json::json!({ "path": "deep_dir", "max_depth": 1 });
+    let scoped_grants = broker_only_tool
+        .invocation_capabilities(&scoped_args)
+        .unwrap();
+    let scoped_broker = Arc::new(StrictGrantTreeBroker::new(
+        "workspace",
+        11,
+        dir.path(),
+        scoped_grants.clone(),
+    ));
+    let mut scoped_inv = make_invocation(scoped_args.clone(), 11);
+    scoped_inv.granted_capabilities = scoped_grants;
+    let scoped_out = broker_only_tool
+        .execute(scoped_inv, make_ctx(scoped_broker.clone()))
+        .await
+        .expect("scoped max_depth=1 must succeed under declared scoped capability");
+    assert_eq!(scoped_broker.glob_calls.load(Ordering::Relaxed), 0);
+    assert!(text_of(&scoped_out).contains("nested/"));
+    assert!(!text_of(&scoped_out).contains("leaf.rs"));
+
+    // 3. Strictly brokered mode enforces `invocation.granted_capabilities` consistently even when
+    //    the underlying proxy does not check invocation grants itself.
+    let shallow_root_grant = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: false,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    let permissive_proxy = Arc::new(ConfinedListReadBroker::new("workspace", 11, dir.path()));
+    for denied_args in [
+        serde_json::json!({ "max_depth": 2 }),
+        serde_json::json!({ "path": "deep_dir", "max_depth": 1 }),
+    ] {
+        let mut denied_inv = make_invocation(denied_args.clone(), 11);
+        denied_inv
+            .granted_capabilities
+            .clone_from(&shallow_root_grant);
+        let err = broker_only_tool
+            .execute(denied_inv, make_ctx(permissive_proxy.clone()))
+            .await
+            .expect_err("broker-only mode must enforce invocation.granted_capabilities");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for {denied_args}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_tree_scoped_safe_dir_traverses_ignored_and_hidden_scopes_and_prunes_excluded_children()
+ {
+    let dir = TempWorkspace::new("scoped-ignored-hidden");
+    // Scope matching DEFAULT_WORKSPACE_TREE_IGNORED_DIRS directly (`build`) and as an ancestor
+    // (`packages/dist/app`).
+    fs::create_dir_all(dir.path().join("build/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("build/target/debug")).unwrap();
+    fs::create_dir_all(dir.path().join("build/build")).unwrap();
+    fs::write(dir.path().join("build/app.js"), "console.log(1);").unwrap();
+    fs::write(dir.path().join("build/sub/mod.js"), "export {};").unwrap();
+    fs::write(dir.path().join("build/sub/target"), "regular file").unwrap();
+    fs::write(dir.path().join("build/target/debug/bin"), "ignored").unwrap();
+    fs::write(dir.path().join("build/build/nested.js"), "ignored").unwrap();
+    fs::write(dir.path().join("build/.hidden"), "secret").unwrap();
+
+    fs::create_dir_all(dir.path().join("packages/dist/app/dist")).unwrap();
+    fs::write(dir.path().join("packages/dist/app/index.js"), "ok").unwrap();
+    fs::write(dir.path().join("packages/dist/app/dist/nested.js"), "no").unwrap();
+
+    // Dot-prefixed scope (`.github/workflows`) with nested hidden entries and ignored dirs.
+    fs::create_dir_all(dir.path().join(".github/workflows/.hidden_dir")).unwrap();
+    fs::create_dir_all(dir.path().join(".github/workflows/target")).unwrap();
+    fs::write(dir.path().join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+    fs::write(dir.path().join(".github/workflows/.secret"), "nope").unwrap();
+    fs::write(
+        dir.path().join(".github/workflows/.hidden_dir/nope.txt"),
+        "nope",
+    )
+    .unwrap();
+    fs::write(dir.path().join(".github/workflows/target/bin"), "nope").unwrap();
+
+    // Non-root scope with >64 caller-excluded files plus a visible file and an excluded subdir.
+    fs::create_dir_all(dir.path().join("scoped_excl/excluded_sub")).unwrap();
+    for idx in 0..80_u32 {
+        fs::write(
+            dir.path().join(format!("scoped_excl/noise-{idx:02}.log")),
+            "log",
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("scoped_excl/visible.rs"), "pub fn ok() {}").unwrap();
+    fs::write(
+        dir.path().join("scoped_excl/excluded_sub/secret.rs"),
+        "secret",
+    )
+    .unwrap();
+
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+
+    // 1. `build_workspace_tree_scoped` on `build` and `packages/dist/app`.
+    let build_tree = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse("build").unwrap(),
+        &WorkspaceTreeConfig::default(),
+    )
+    .unwrap();
+    assert!(build_tree.rendered.contains("app.js"));
+    assert!(build_tree.rendered.contains("mod.js"));
+    assert!(build_tree.rendered.contains("- target"));
+    assert!(!build_tree.rendered.contains("target/"));
+    assert!(!build_tree.rendered.contains("build/"));
+    assert!(!build_tree.rendered.contains(".hidden"));
+
+    let dist_tree = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse("packages/dist/app").unwrap(),
+        &WorkspaceTreeConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(dist_tree.root_label, "packages/dist/app");
+    assert!(dist_tree.rendered.contains("index.js"));
+    assert!(!dist_tree.rendered.contains("- dist/"));
+    assert!(
+        !dist_tree
+            .root
+            .children
+            .iter()
+            .any(|child| child.name == "dist")
+    );
+    assert!(!dist_tree.rendered.contains("nested.js"));
+
+    // 2. `build_workspace_tree_scoped` on `.github` and `.github/workflows`.
+    let github_tree = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse(".github").unwrap(),
+        &WorkspaceTreeConfig::default(),
+    )
+    .unwrap();
+    assert!(github_tree.rendered.contains("workflows/"));
+    assert!(github_tree.rendered.contains("ci.yml"));
+    assert!(!github_tree.rendered.contains(".secret"));
+    assert!(!github_tree.rendered.contains(".hidden_dir"));
+    assert!(!github_tree.rendered.contains("target/"));
+
+    // 3. `max_depth: 0` probe on `scoped_excl` is NOT starved by 80 caller-excluded `.log` files.
+    let probe_cfg = WorkspaceTreeConfig::default()
+        .with_max_depth(0)
+        .with_exclude_patterns(vec!["*.log".to_owned(), "excluded_sub".to_owned()]);
+    let probe_tree = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse("scoped_excl").unwrap(),
+        &probe_cfg,
+    )
+    .unwrap();
+    assert!(probe_tree.root.depth_limited);
+    assert!(probe_tree.truncated);
+    assert!(
+        probe_tree
+            .truncation_reasons
+            .contains(&TreeTruncationReason::MaxDepth)
+    );
+
+    // 4. `WorkspaceTreeTool::with_direct_confined_root` matches `build_workspace_tree_scoped` AND
+    //    never opens or authorizes excluded/hidden subdirectories beneath a non-root scope.
+    let direct_tool = WorkspaceTreeTool::new()
+        .with_direct_confined_root(ResourceHandleId::new("workspace").unwrap(), safe_dir);
+
+    let mut selective_broker = MinimalListOnlyBroker::new("workspace", 5, 1, 1);
+    selective_broker
+        .denied_dirs
+        .push("scoped_excl/excluded_sub".to_owned());
+    selective_broker
+        .denied_dirs
+        .push(".github/workflows/.hidden_dir".to_owned());
+    selective_broker.denied_dirs.push("build/target".to_owned());
+    let selective_proxy = Arc::new(selective_broker);
+
+    let local_build = direct_tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": "build" }), 5),
+            make_ctx(selective_proxy.clone()),
+        )
+        .await
+        .expect("direct scoped walk under `build` must succeed without opening build/target");
+    assert!(text_of(&local_build).contains("app.js"));
+    assert!(!text_of(&local_build).contains("target/"));
+
+    let local_github = direct_tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": ".github/workflows" }), 5),
+            make_ctx(selective_proxy.clone()),
+        )
+        .await
+        .expect(
+            "direct scoped walk under `.github/workflows` must succeed without opening .hidden_dir",
+        );
+    assert!(text_of(&local_github).contains("ci.yml"));
+    assert!(!text_of(&local_github).contains(".secret"));
+    assert!(!text_of(&local_github).contains(".hidden_dir"));
+
+    let local_excl = direct_tool
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "path": "scoped_excl",
+                    "exclude": ["*.log", "excluded_sub"]
+                }),
+                5,
+            ),
+            make_ctx(selective_proxy.clone()),
+        )
+        .await
+        .expect("direct scoped walk must prune excluded_sub before authorizing it");
+    assert!(text_of(&local_excl).contains("visible.rs"));
+    assert!(!text_of(&local_excl).contains("noise-00.log"));
+    assert!(!text_of(&local_excl).contains("excluded_sub"));
+
+    let local_excl_zero = direct_tool
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "path": "scoped_excl",
+                    "max_depth": 0,
+                    "exclude": ["*.log", "excluded_sub"]
+                }),
+                5,
+            ),
+            make_ctx(selective_proxy),
+        )
+        .await
+        .expect("direct scoped max_depth=0 probe must not be starved by >64 excluded files");
+    assert_eq!(local_excl_zero.details_json["truncated"], true);
+    assert!(text_of(&local_excl_zero).contains("max_depth=0"));
+}
+
+struct ReclassifyingListStatBroker {
+    allowed_root: ResourceHandleId,
+    expected_lease: LeaseEpoch,
+}
+
+#[async_trait]
+impl HostCapProxy for ReclassifyingListStatBroker {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused".into()))
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if req.lease_epoch != self.expected_lease {
+            return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
+        }
+        Ok(HostFsListResponse {
+            entries: vec![
+                HostFsDirEntry {
+                    name: "link_entry".to_owned(),
+                    is_dir: false,
+                    byte_size: 42,
+                },
+                HostFsDirEntry {
+                    name: "fifo_entry".to_owned(),
+                    is_dir: false,
+                    byte_size: 99,
+                },
+                HostFsDirEntry {
+                    name: "real.rs".to_owned(),
+                    is_dir: false,
+                    byte_size: 128,
+                },
+            ],
+            truncated: false,
+        })
+    }
+
+    async fn fs_stat(&self, req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if req.lease_epoch != self.expected_lease {
+            return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
+        }
+        let (kind, byte_size) = match req.relative_path.as_str() {
+            "link_entry" => (HostFsEntryKind::Symlink, 42),
+            "fifo_entry" => (HostFsEntryKind::Other, 99),
+            _ => (HostFsEntryKind::File, 128),
+        };
+        Ok(HostFsStatResponse {
+            exists: true,
+            kind: Some(kind),
+            byte_size,
+            readonly: false,
+            modified_unix_ms: Some(1_735_787_040_000),
+        })
+    }
+}
+
+#[tokio::test]
+async fn workspace_tree_broker_handles_literal_bang_gitignore_stat_reclassification_and_startup_order_label()
+ {
+    // 1. Anchored `/!README.md` and double-bang `!!secret.env` in broker `.gitignore` must never
+    //    invert all other files.
+    let dir = TempWorkspace::new("broker-literal-bang-gitignore");
+    fs::write(
+        dir.path().join(".gitignore"),
+        "/!README.md\n*.env\n!!secret.env\n",
+    )
+    .unwrap();
+    for name in [
+        "README.md",
+        "!README.md",
+        "secret.env",
+        "!secret.env",
+        "other.env",
+        "keep.rs",
+    ] {
+        fs::write(dir.path().join(name), "content").unwrap();
+    }
+
+    let list_broker = Arc::new(ConfinedListReadBroker::new("workspace", 6, dir.path()));
+    let req = BrokeredWorkspaceTreeRequest {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        relative_path: RelativeResourcePath::root(),
+        lease_epoch: LeaseEpoch::new(6),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let tree = build_workspace_tree_via_broker(
+        &make_ctx(list_broker),
+        &req,
+        &WorkspaceTreeConfig::default(),
+    )
+    .await
+    .expect("broker gitignore walk must succeed");
+
+    let child_names: Vec<&str> = tree
+        .root
+        .children
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect();
+    assert!(child_names.contains(&"README.md"), "got {child_names:?}");
+    assert!(child_names.contains(&"keep.rs"), "got {child_names:?}");
+    assert!(child_names.contains(&"!secret.env"), "got {child_names:?}");
+    assert!(!child_names.contains(&"!README.md"), "got {child_names:?}");
+    assert!(!child_names.contains(&"secret.env"), "got {child_names:?}");
+    assert!(!child_names.contains(&"other.env"), "got {child_names:?}");
+
+    // 2. Startup prompt wrapper uses `"lexical order"` when `ranked_by_mtime == false` (list-only
+    //    broker without `fs_stat`, or `TreeSortOrder::Lexical`).
+    assert!(!tree.ranked_by_mtime);
+    let startup_unranked = render_startup_workspace_tree(&tree);
+    assert!(startup_unranked.contains("lexical order"));
+    assert!(!startup_unranked.contains("newest mtime first"));
+
+    let safe_dir = SafeDir::open(dir.path()).unwrap();
+    let lexical_tree = build_workspace_tree(
+        &safe_dir,
+        &WorkspaceTreeConfig::default().with_sort_order(TreeSortOrder::Lexical),
+    )
+    .unwrap();
+    assert!(!lexical_tree.ranked_by_mtime);
+    let startup_lexical = render_startup_workspace_tree(&lexical_tree);
+    assert!(startup_lexical.contains("lexical order"));
+    assert!(!startup_lexical.contains("newest mtime first"));
+
+    // 3. `fs_stat` reclassification to `Symlink` or `Other` zeros `byte_size`.
+    let reclass_broker = Arc::new(ReclassifyingListStatBroker {
+        allowed_root: ResourceHandleId::new("workspace").unwrap(),
+        expected_lease: LeaseEpoch::new(6),
+    });
+    let reclass_tree = build_workspace_tree_via_broker(
+        &make_ctx(reclass_broker),
+        &req,
+        &WorkspaceTreeConfig::default().with_max_depth(1),
+    )
+    .await
+    .expect("reclassifying broker must succeed");
+
+    let link_node = reclass_tree
+        .root
+        .children
+        .iter()
+        .find(|node| node.name == "link_entry")
+        .unwrap();
+    assert_eq!(link_node.kind, WorkspaceTreeEntryKind::Symlink);
+    assert_eq!(link_node.byte_size, 0);
+
+    let fifo_node = reclass_tree
+        .root
+        .children
+        .iter()
+        .find(|node| node.name == "fifo_entry")
+        .unwrap();
+    assert_eq!(fifo_node.kind, WorkspaceTreeEntryKind::Other);
+    assert_eq!(fifo_node.byte_size, 0);
+
+    let file_node = reclass_tree
+        .root
+        .children
+        .iter()
+        .find(|node| node.name == "real.rs")
+        .unwrap();
+    assert_eq!(file_node.kind, WorkspaceTreeEntryKind::File);
+    assert_eq!(file_node.byte_size, 128);
+
+    // 4. `max_lines: Some(1)` combined with tight `max_output_bytes` never exceeds 1 line or byte cap.
+    let long_subpath = "a".repeat(80);
+    fs::create_dir_all(dir.path().join(&long_subpath)).unwrap();
+    fs::write(dir.path().join(&long_subpath).join("x.rs"), "x").unwrap();
+    let long_rel = RelativeResourcePath::parse(&long_subpath).unwrap();
+    let single_line_capped = build_workspace_tree_scoped(
+        &safe_dir,
+        &long_rel,
+        &WorkspaceTreeConfig::default()
+            .with_max_lines(Some(1))
+            .with_max_output_bytes(50),
+    )
+    .unwrap();
+    assert!(single_line_capped.rendered_bytes <= 50);
+    assert_eq!(
+        single_line_capped.rendered.len(),
+        single_line_capped.rendered_bytes
+    );
+    assert!(
+        single_line_capped.total_lines <= 1,
+        "expected <= 1 line, got {}: {:?}",
+        single_line_capped.total_lines,
+        single_line_capped.rendered
+    );
+    assert!(single_line_capped.rendered.lines().count() <= 1);
 }
