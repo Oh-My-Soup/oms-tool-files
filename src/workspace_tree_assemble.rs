@@ -19,9 +19,8 @@ pub(crate) fn assemble_workspace_tree(
     config: &ValidatedTreeConfig,
 ) -> WorkspaceTree {
     let mut by_path: BTreeMap<String, RawTreeEntry> = BTreeMap::new();
-    let mut depth_limited_dirs = raw.depth_limited_dirs;
+    let mut raw_depth_limited_dirs = raw.depth_limited_dirs;
     let mut hit_max_depth = raw.walk_hit_max_depth;
-    let mut root_depth_limited = raw.walk_hit_max_depth && config.max_depth == 0;
 
     for entry in raw.entries {
         let trimmed = entry.rel_path.trim_matches('/');
@@ -31,10 +30,8 @@ pub(crate) fn assemble_workspace_tree(
         let depth = trimmed.split('/').count();
         if depth > config.max_depth {
             hit_max_depth = true;
-            if config.max_depth == 0 {
-                root_depth_limited = true;
-            } else if let Some(ancestor) = nth_ancestor(trimmed, config.max_depth) {
-                depth_limited_dirs.insert(ancestor.to_owned());
+            if let Some(ancestor) = nth_ancestor(trimmed, config.max_depth) {
+                raw_depth_limited_dirs.insert(ancestor.to_owned());
             }
             continue;
         }
@@ -57,6 +54,37 @@ pub(crate) fn assemble_workspace_tree(
             });
     }
 
+    // Normalize `depth_limited_dirs` within `config.max_depth` and synthesize missing directory
+    // nodes BEFORE the ancestor-synthesis pass so file-only brokers never drop directories.
+    let mut depth_limited_dirs = BTreeSet::new();
+    for dir_path in raw_depth_limited_dirs {
+        let trimmed = dir_path.trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if config.max_depth == 0 {
+            hit_max_depth = true;
+            continue;
+        }
+        let depth = trimmed.split('/').count();
+        let effective = if depth > config.max_depth {
+            hit_max_depth = true;
+            nth_ancestor(trimmed, config.max_depth).unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        let owned = effective.to_owned();
+        by_path
+            .entry(owned.clone())
+            .or_insert_with(|| RawTreeEntry {
+                rel_path: owned.clone(),
+                kind: WorkspaceTreeEntryKind::Directory,
+                byte_size: 0,
+                modified_unix_ms: None,
+            });
+        depth_limited_dirs.insert(owned);
+    }
+
     // Synthesize any missing parent directory nodes (e.g. from brokers that omit parent entries).
     let existing_paths: Vec<String> = by_path.keys().cloned().collect();
     for path in existing_paths {
@@ -76,6 +104,8 @@ pub(crate) fn assemble_workspace_tree(
             cursor = parent;
         }
     }
+
+    let root_depth_limited = hit_max_depth && (config.max_depth == 0 || by_path.is_empty());
 
     let discovered_entries = by_path.len();
 
@@ -455,4 +485,96 @@ fn prune_unselected_nodes(node: &mut WorkspaceTreeNode, selected: &BTreeSet<Stri
         }
     }
     node.children = kept;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_tree::WorkspaceTreeConfig;
+
+    #[test]
+    fn assemble_workspace_tree_synthesizes_depth_limited_dirs_and_ancestors_from_file_only_inputs()
+    {
+        // Case 1: max_depth = 1 with only deeper files synthesizes depth-1 dirs instead of empty tree.
+        let cfg_one = WorkspaceTreeConfig::default().with_max_depth(1);
+        let validated_one = ValidatedTreeConfig::from_config(&cfg_one).unwrap();
+        let tree_one = assemble_workspace_tree(
+            RawTreeInput {
+                root_label: ".".to_owned(),
+                entries: vec![
+                    RawTreeEntry {
+                        rel_path: "src/core/hot.rs".to_owned(),
+                        kind: WorkspaceTreeEntryKind::File,
+                        byte_size: 42,
+                        modified_unix_ms: Some(1_735_787_040_000),
+                    },
+                    RawTreeEntry {
+                        rel_path: "docs/old.md".to_owned(),
+                        kind: WorkspaceTreeEntryKind::File,
+                        byte_size: 10,
+                        modified_unix_ms: Some(1_700_000_000_000),
+                    },
+                ],
+                walk_hit_max_depth: false,
+                walk_hit_max_entries: false,
+                broker_truncated: false,
+                depth_limited_dirs: BTreeSet::new(),
+            },
+            &validated_one,
+        );
+        assert_eq!(tree_one.total_entries, 2);
+        assert!(tree_one.truncated);
+        assert!(
+            tree_one
+                .truncation_reasons
+                .contains(&TreeTruncationReason::MaxDepth)
+        );
+        let names_one: Vec<&str> = tree_one
+            .root
+            .children
+            .iter()
+            .map(|child| child.name.as_str())
+            .collect();
+        assert_eq!(names_one, vec!["docs", "src"]);
+        assert!(
+            tree_one
+                .root
+                .children
+                .iter()
+                .all(|child| child.depth_limited)
+        );
+
+        // Case 2: max_depth = 3 with pre-populated depth_limited_dirs synthesizes both leaf and ancestors.
+        let cfg_three = WorkspaceTreeConfig::default().with_max_depth(3);
+        let validated_three = ValidatedTreeConfig::from_config(&cfg_three).unwrap();
+        let mut limited = BTreeSet::new();
+        limited.insert("src/a/b".to_owned());
+        let tree_three = assemble_workspace_tree(
+            RawTreeInput {
+                root_label: ".".to_owned(),
+                entries: Vec::new(),
+                walk_hit_max_depth: true,
+                walk_hit_max_entries: false,
+                broker_truncated: false,
+                depth_limited_dirs: limited,
+            },
+            &validated_three,
+        );
+        assert_eq!(tree_three.total_entries, 3);
+        let src = tree_three
+            .root
+            .children
+            .iter()
+            .find(|child| child.name == "src")
+            .unwrap();
+        assert!(!src.depth_limited);
+        let dir_a = src.children.iter().find(|child| child.name == "a").unwrap();
+        assert!(!dir_a.depth_limited);
+        let dir_b = dir_a
+            .children
+            .iter()
+            .find(|child| child.name == "b")
+            .unwrap();
+        assert!(dir_b.depth_limited);
+    }
 }

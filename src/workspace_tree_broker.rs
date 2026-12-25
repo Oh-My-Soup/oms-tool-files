@@ -7,17 +7,19 @@
 use std::collections::BTreeSet;
 
 use oms_contracts::{
-    CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
+    CapabilityEpoch, CapabilitySpec, LeaseEpoch, PolicyEpoch, RelativeResourcePath,
+    ResourceHandleId,
 };
 use oms_platform_fs_safe::glob_match;
 use oms_sdk::{
     HostFsGlobRequest, HostFsListRequest, HostFsReadRequest, HostFsStatRequest, SdkError,
     ToolExecutionContext,
+    fs_grant::{authorize_fs_list, authorize_fs_read, authorize_fs_stat},
 };
 
 use crate::{
     glob::{is_fs_glob_unsupported, is_fs_stat_unsupported},
-    glob_filter::{has_hidden_component, strip_scope_prefix},
+    glob_filter::{MAX_GLOB_PATTERN_BYTES, has_hidden_component, strip_scope_prefix},
     workspace_tree::{
         MAX_TREE_WALK_SCAN_ENTRIES, RawTreeEntry, RawTreeInput, ValidatedTreeConfig, WorkspaceTree,
         WorkspaceTreeConfig, WorkspaceTreeEntryKind,
@@ -78,9 +80,12 @@ impl BrokeredWorkspaceTreeRequest {
 /// Build a confined, mtime-prioritized recursive [`WorkspaceTree`] strictly through an
 /// authorized [`oms_sdk::HostCapProxy`] without direct filesystem access (`R13`).
 ///
-/// Prefers `HostCapProxy::fs_glob` (with bounded `fs_stat` mtime enrichment), falling back to a
-/// bounded recursive `fs_list` traversal only when the proxy explicitly reports `fs_glob`
-/// unsupported. Never swallows broker policy denials or stale fencing epochs (`CS-34`).
+/// For `max_depth <= 1`, performs a single non-recursive `HostCapProxy::fs_list` (plus bounded
+/// `fs_stat` mtime enrichment for immediate children) so shallow trees never trigger recursive
+/// `fs_glob` traversal or require `allow_subdirectories`. For `max_depth > 1`, prefers
+/// `HostCapProxy::fs_glob` (with bounded `fs_stat` mtime enrichment), falling back to a bounded
+/// recursive `fs_list` traversal only when the proxy explicitly reports `fs_glob` unsupported.
+/// Never swallows broker policy denials or stale fencing epochs (`CS-34`).
 pub async fn build_workspace_tree_via_broker(
     ctx: &ToolExecutionContext,
     req: &BrokeredWorkspaceTreeRequest,
@@ -92,17 +97,23 @@ pub async fn build_workspace_tree_via_broker(
         ));
     }
     let validated = ValidatedTreeConfig::from_config(config)?;
-    run_broker_tree(ctx, req, &validated).await
+    run_broker_tree(ctx, req, &validated, &[]).await
 }
 
 pub(crate) async fn run_broker_tree(
     ctx: &ToolExecutionContext,
     req: &BrokeredWorkspaceTreeRequest,
     validated: &ValidatedTreeConfig,
+    granted_capabilities: &[CapabilitySpec],
 ) -> Result<WorkspaceTree, SdkError> {
-    match try_broker_glob_tree(ctx, req, validated).await {
+    if validated.max_depth <= 1 {
+        return run_broker_list_tree(ctx, req, validated, granted_capabilities).await;
+    }
+    match try_broker_glob_tree(ctx, req, validated, granted_capabilities).await {
         Ok(tree) => Ok(tree),
-        Err(err) if is_fs_glob_unsupported(&err) => run_broker_list_tree(ctx, req, validated).await,
+        Err(err) if is_fs_glob_unsupported(&err) => {
+            run_broker_list_tree(ctx, req, validated, granted_capabilities).await
+        }
         Err(err) => Err(err),
     }
 }
@@ -111,7 +122,12 @@ pub(crate) async fn try_broker_glob_tree(
     ctx: &ToolExecutionContext,
     req: &BrokeredWorkspaceTreeRequest,
     validated: &ValidatedTreeConfig,
+    granted_capabilities: &[CapabilitySpec],
 ) -> Result<WorkspaceTree, SdkError> {
+    if validated.max_depth <= 1 {
+        return run_broker_list_tree(ctx, req, validated, granted_capabilities).await;
+    }
+
     let fetch_limit = if validated.respect_gitignore {
         BROKER_TREE_GLOB_FETCH_CAP
     } else {
@@ -140,6 +156,7 @@ pub(crate) async fn try_broker_glob_tree(
     }
 
     let mut entries = Vec::new();
+    let mut seen_paths = BTreeSet::new();
     let mut walk_hit_max_depth = false;
     let mut depth_limited_dirs = BTreeSet::new();
 
@@ -164,15 +181,31 @@ pub(crate) async fn try_broker_glob_tree(
             }
             continue;
         }
+        seen_paths.insert(rel_under_scope.to_owned());
         entries.push(RawTreeEntry {
             rel_path: rel_under_scope.to_owned(),
             kind,
-            byte_size: entry.byte_size,
+            byte_size: if kind == WorkspaceTreeEntryKind::File {
+                entry.byte_size
+            } else {
+                0
+            },
             modified_unix_ms: None,
         });
     }
 
-    enrich_entries_via_fs_stat(ctx, req, &mut entries).await?;
+    for dir_path in &depth_limited_dirs {
+        if !seen_paths.contains(dir_path) {
+            entries.push(RawTreeEntry {
+                rel_path: dir_path.clone(),
+                kind: WorkspaceTreeEntryKind::Directory,
+                byte_size: 0,
+                modified_unix_ms: None,
+            });
+        }
+    }
+
+    enrich_entries_via_fs_stat(ctx, req, &mut entries, granted_capabilities).await?;
 
     let root_label = if req.relative_path.is_root() {
         ".".to_owned()
@@ -204,6 +237,7 @@ async fn run_broker_list_tree(
     ctx: &ToolExecutionContext,
     req: &BrokeredWorkspaceTreeRequest,
     validated: &ValidatedTreeConfig,
+    granted_capabilities: &[CapabilitySpec],
 ) -> Result<WorkspaceTree, SdkError> {
     let mut entries = Vec::new();
     let mut depth_limited_dirs = BTreeSet::new();
@@ -230,6 +264,15 @@ async fn run_broker_list_tree(
         if list_calls >= MAX_TREE_BROKER_LIST_CALLS {
             broker_truncated = true;
             break;
+        }
+        if !granted_capabilities.is_empty()
+            && !authorize_fs_list(granted_capabilities, &req.root_handle, &frame.full_rel)
+        {
+            return Err(SdkError::CapabilityDenied(format!(
+                "tree directory listing `{}` on root `{}` denied by granted capabilities",
+                frame.full_rel.as_str(),
+                req.root_handle
+            )));
         }
         list_calls = list_calls.saturating_add(1);
 
@@ -260,6 +303,7 @@ async fn run_broker_list_tree(
                 req,
                 &frame.full_rel,
                 &frame.scope_rel,
+                granted_capabilities,
                 &mut gitignore_rules,
             )
             .await?;
@@ -362,7 +406,7 @@ async fn run_broker_list_tree(
         }
     }
 
-    enrich_entries_via_fs_stat(ctx, req, &mut entries).await?;
+    enrich_entries_via_fs_stat(ctx, req, &mut entries, granted_capabilities).await?;
 
     let root_label = if req.relative_path.is_root() {
         ".".to_owned()
@@ -387,6 +431,7 @@ async fn enrich_entries_via_fs_stat(
     ctx: &ToolExecutionContext,
     req: &BrokeredWorkspaceTreeRequest,
     entries: &mut [RawTreeEntry],
+    granted_capabilities: &[CapabilitySpec],
 ) -> Result<(), SdkError> {
     let stat_limit = entries.len().min(MAX_TREE_STAT_ENRICH_ENTRIES);
     for entry in entries.iter_mut().take(stat_limit) {
@@ -403,6 +448,11 @@ async fn enrich_entries_via_fs_stat(
         let Ok(rel_path) = RelativeResourcePath::parse(&full_path_str) else {
             continue;
         };
+        if !granted_capabilities.is_empty()
+            && !authorize_fs_stat(granted_capabilities, &req.root_handle, &rel_path)
+        {
+            continue;
+        }
         match ctx
             .host_caps
             .fs_stat(HostFsStatRequest {
@@ -420,6 +470,9 @@ async fn enrich_entries_via_fs_stat(
                 }
                 if let Some(kind) = stat.kind {
                     entry.kind = WorkspaceTreeEntryKind::from_host_kind(kind);
+                    if entry.kind != WorkspaceTreeEntryKind::File {
+                        entry.byte_size = 0;
+                    }
                 }
             }
             Err(SdkError::StaleEpoch(msg)) => return Err(SdkError::StaleEpoch(msg)),
@@ -477,6 +530,17 @@ impl SimpleGitignoreRule {
             Some(_) => return None,
             None => (false, after_slash),
         };
+        // `oms_platform_fs_safe::glob_match` treats a leading `!` as match negation, whereas
+        // `.gitignore` negation was already stripped above; escape any remaining leading `!` so
+        // patterns like `/!README.md` or `!!secret.env` match a literal `!` (`CS-34`, `CS-85`).
+        let pattern = if core.starts_with('!') {
+            format!("\\{core}")
+        } else {
+            core.to_owned()
+        };
+        if pattern.len() > MAX_GLOB_PATTERN_BYTES {
+            return None;
+        }
         let match_basename = !anchored && !core.contains('/');
         Some(Self {
             negated,
@@ -485,7 +549,7 @@ impl SimpleGitignoreRule {
             base_prefix: base_prefix
                 .filter(|pref| !pref.is_empty())
                 .map(str::to_owned),
-            pattern: core.to_owned(),
+            pattern,
         })
     }
 
@@ -518,6 +582,7 @@ async fn load_broker_gitignore_rules(
     req: &BrokeredWorkspaceTreeRequest,
     dir_full_rel: &RelativeResourcePath,
     dir_scope_rel: &str,
+    granted_capabilities: &[CapabilitySpec],
     out_rules: &mut Vec<SimpleGitignoreRule>,
 ) -> Result<(), SdkError> {
     if out_rules.len() >= MAX_BROKER_GITIGNORE_RULES {
@@ -531,6 +596,20 @@ async fn load_broker_gitignore_rules(
     let Ok(gitignore_path) = RelativeResourcePath::parse(&gitignore_str) else {
         return Ok(());
     };
+    if !granted_capabilities.is_empty()
+        && !authorize_fs_read(
+            granted_capabilities,
+            &req.root_handle,
+            &gitignore_path,
+            u64::from(MAX_BROKER_GITIGNORE_BYTES),
+        )
+    {
+        return Err(SdkError::CapabilityDenied(format!(
+            "tree `.gitignore` read `{}` on root `{}` denied by granted capabilities",
+            gitignore_path.as_str(),
+            req.root_handle
+        )));
+    }
 
     let resp = match ctx
         .host_caps
@@ -578,4 +657,38 @@ fn is_gitignored(
         }
     }
     ignored
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_gitignore_rule_treats_anchored_and_double_bang_leading_exclamation_as_literal() {
+        let anchored_bang = SimpleGitignoreRule::parse("/!README.md", None).unwrap();
+        assert!(!anchored_bang.negated);
+        assert!(anchored_bang.matches("!README.md", "!README.md", false));
+        assert!(!anchored_bang.matches("README.md", "README.md", false));
+        assert!(!anchored_bang.matches("src/lib.rs", "lib.rs", false));
+        assert!(!anchored_bang.matches("sub/!README.md", "!README.md", false));
+
+        let ignore_env = SimpleGitignoreRule::parse("*.env", None).unwrap();
+        let double_bang = SimpleGitignoreRule::parse("!!secret.env", None).unwrap();
+        assert!(double_bang.negated);
+        let rules = [ignore_env, double_bang];
+        assert!(is_gitignored(&rules, "secret.env", "secret.env", false));
+        assert!(is_gitignored(&rules, "other.env", "other.env", false));
+        assert!(!is_gitignored(&rules, "!secret.env", "!secret.env", false));
+        assert!(!is_gitignored(&rules, "keep.rs", "keep.rs", false));
+
+        let negated_anchored = SimpleGitignoreRule::parse("!/!README.md", None).unwrap();
+        let neg_rules = [anchored_bang, negated_anchored];
+        assert!(!is_gitignored(
+            &neg_rules,
+            "!README.md",
+            "!README.md",
+            false
+        ));
+        assert!(!is_gitignored(&neg_rules, "README.md", "README.md", false));
+    }
 }

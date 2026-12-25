@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     glob::map_fs_safe_error,
-    glob_filter::{GlobFilterSet, ancestor_sibling_exclusions, strip_scope_prefix},
+    glob_filter::{
+        GlobFilterSet, ancestor_sibling_exclusions, escape_glob_literal, has_hidden_component,
+        strip_scope_prefix,
+    },
     workspace_tree_assemble::assemble_workspace_tree,
 };
 
@@ -310,7 +313,7 @@ pub(crate) struct ValidatedTreeConfig {
     pub(crate) include_hidden: bool,
     pub(crate) respect_gitignore: bool,
     pub(crate) use_default_ignores: bool,
-    pub(crate) exclude_filter: GlobFilterSet,
+    exclude_filter: GlobFilterSet,
     pub(crate) render_style: TreeRenderStyle,
     pub(crate) metadata_mode: TreeMetadataMode,
     pub(crate) sort_order: TreeSortOrder,
@@ -363,18 +366,52 @@ impl ValidatedTreeConfig {
         })
     }
 
-    /// Build `WalkConfig::exclude_patterns` combining default directory ignores and root-scoped
-    /// caller exclusions.
-    pub(crate) fn walk_exclude_patterns(&self, scope_is_root: bool) -> Vec<String> {
+    /// Returns the `WalkConfig::include_hidden` flag required to traverse ancestor segments of
+    /// `subpath` without pruning dot-prefixed scope paths. When `self.include_hidden` is `false`,
+    /// hidden entries strictly beneath `subpath` are excluded via [`Self::walk_exclude_patterns`].
+    pub(crate) fn walk_include_hidden(&self, subpath: &RelativeResourcePath) -> bool {
+        self.include_hidden || (!subpath.is_root() && has_hidden_component(subpath.as_str()))
+    }
+
+    /// Build `WalkConfig::exclude_patterns` combining default directory ignores, scoped hidden
+    /// exclusions (when descending through a dot-prefixed `subpath`), and caller exclusions
+    /// strictly beneath `subpath` so ancestor segments of `subpath` are never pruned.
+    pub(crate) fn walk_exclude_patterns(&self, subpath: &RelativeResourcePath) -> Vec<String> {
         let mut patterns = Vec::new();
+        if subpath.is_root() {
+            if self.use_default_ignores {
+                for dir_name in DEFAULT_WORKSPACE_TREE_IGNORED_DIRS {
+                    patterns.push(format!("{dir_name}/"));
+                }
+                patterns.push(".DS_Store".to_owned());
+            }
+            patterns.extend(self.exclude_filter.walk_exclude_patterns());
+            return patterns;
+        }
+
+        let scoped_prefix = escape_glob_literal(subpath.as_str());
+        if !self.include_hidden && has_hidden_component(subpath.as_str()) {
+            patterns.push(format!("/{scoped_prefix}/**/.*"));
+        }
         if self.use_default_ignores {
             for dir_name in DEFAULT_WORKSPACE_TREE_IGNORED_DIRS {
-                patterns.push(format!("{dir_name}/"));
+                patterns.push(format!("/{scoped_prefix}/**/{dir_name}/"));
             }
-            patterns.push(".DS_Store".to_owned());
+            patterns.push(format!("/{scoped_prefix}/**/.DS_Store"));
         }
-        if scope_is_root {
-            patterns.extend(self.exclude_filter.walk_exclude_patterns());
+        for raw_pat in self.exclude_filter.walk_exclude_patterns() {
+            let anchored = raw_pat.starts_with('/');
+            let dir_only = raw_pat.ends_with('/');
+            let core = raw_pat.trim_start_matches('/').trim_end_matches('/');
+            if core.is_empty() {
+                continue;
+            }
+            let suffix = if dir_only { "/" } else { "" };
+            if !anchored && !core.contains('/') {
+                patterns.push(format!("/{scoped_prefix}/**/{core}{suffix}"));
+            } else {
+                patterns.push(format!("/{scoped_prefix}/{core}{suffix}"));
+            }
         }
         patterns
     }
@@ -391,7 +428,7 @@ impl ValidatedTreeConfig {
 
 /// Returns `true` when `rel_path` matches a default ignored directory (or lies beneath one) or is
 /// a `.DS_Store` metadata file. Regular files bearing an ignored directory name are preserved.
-pub(crate) fn is_default_ignored_path(rel_path: &str, kind: WorkspaceTreeEntryKind) -> bool {
+fn is_default_ignored_path(rel_path: &str, kind: WorkspaceTreeEntryKind) -> bool {
     let mut segments = rel_path.split('/').filter(|seg| !seg.is_empty()).peekable();
     while let Some(segment) = segments.next() {
         if segment == ".DS_Store" {
@@ -522,8 +559,9 @@ pub fn build_workspace_tree_scoped(
         subpath.as_str().to_owned()
     };
 
+    let walk_include_hidden = validated.walk_include_hidden(subpath);
     let mut walk_excludes = ancestor_sibling_exclusions(safe_dir, subpath);
-    walk_excludes.extend(validated.walk_exclude_patterns(subpath.is_root()));
+    walk_excludes.extend(validated.walk_exclude_patterns(subpath));
 
     if validated.max_depth == 0 {
         let probe_depth = scope_depth.saturating_add(1).min(DEFAULT_WALK_MAX_DEPTH);
@@ -531,9 +569,9 @@ pub fn build_workspace_tree_scoped(
             safe_dir,
             &WalkConfig {
                 max_depth: probe_depth,
-                max_entries: 64,
+                max_entries: scope_depth.saturating_add(64),
                 follow_symlinks: false,
-                include_hidden: validated.include_hidden,
+                include_hidden: walk_include_hidden,
                 exclude_patterns: walk_excludes,
                 respect_gitignore_names: validated.respect_gitignore,
             },
@@ -544,15 +582,26 @@ pub fn build_workspace_tree_scoped(
             let Some(rel) = strip_scope_prefix(subpath, &entry.rel_path) else {
                 return false;
             };
+            if !validated.include_hidden && has_hidden_component(rel) {
+                return false;
+            }
             let kind = WorkspaceTreeEntryKind::from_walk_kind(entry.file_type);
             !validated.is_excluded(rel, kind)
         });
+        let walk_hit_max_depth = has_visible_children
+            || (scope_depth >= DEFAULT_WALK_MAX_DEPTH
+                && probe_report.limit_reason == Some(WalkLimitReason::MaxDepth));
+        let walk_hit_max_entries = !has_visible_children
+            && matches!(
+                probe_report.limit_reason,
+                Some(WalkLimitReason::MaxEntries | WalkLimitReason::MaxScannedEntries)
+            );
         return Ok(assemble_workspace_tree(
             RawTreeInput {
                 root_label,
                 entries: Vec::new(),
-                walk_hit_max_depth: has_visible_children,
-                walk_hit_max_entries: false,
+                walk_hit_max_depth,
+                walk_hit_max_entries,
                 broker_truncated: false,
                 depth_limited_dirs: BTreeSet::new(),
             },
@@ -569,7 +618,7 @@ pub fn build_workspace_tree_scoped(
             max_depth: walk_max_depth,
             max_entries: MAX_TREE_WALK_SCAN_ENTRIES,
             follow_symlinks: false,
-            include_hidden: validated.include_hidden,
+            include_hidden: walk_include_hidden,
             exclude_patterns: walk_excludes,
             respect_gitignore_names: validated.respect_gitignore,
         },
@@ -612,20 +661,35 @@ pub(crate) fn raw_input_from_walk_report(
     root_label: String,
     validated: &ValidatedTreeConfig,
 ) -> RawTreeInput {
+    let scope_depth = if subpath.is_root() {
+        0
+    } else {
+        subpath.segments().count()
+    };
+    let effective_rel_max_depth = DEFAULT_WALK_MAX_DEPTH
+        .saturating_sub(scope_depth)
+        .min(validated.max_depth);
+
     let mut entries = Vec::with_capacity(report.entries.len());
-    let mut has_dir_at_max_depth = false;
+    let mut dirs_at_effective_max_depth = BTreeSet::new();
 
     for walk_entry in &report.entries {
         let Some(rel_under_scope) = strip_scope_prefix(subpath, &walk_entry.rel_path) else {
             continue;
         };
+        if !validated.include_hidden && has_hidden_component(rel_under_scope) {
+            continue;
+        }
         let kind = WorkspaceTreeEntryKind::from_walk_kind(walk_entry.file_type);
         if !subpath.is_root() && validated.is_excluded(rel_under_scope, kind) {
             continue;
         }
         let depth = rel_under_scope.split('/').count();
-        if kind == WorkspaceTreeEntryKind::Directory && depth == validated.max_depth {
-            has_dir_at_max_depth = true;
+        if kind == WorkspaceTreeEntryKind::Directory
+            && effective_rel_max_depth > 0
+            && depth == effective_rel_max_depth
+        {
+            dirs_at_effective_max_depth.insert(rel_under_scope.to_owned());
         }
         entries.push(RawTreeEntry {
             rel_path: rel_under_scope.to_owned(),
@@ -637,8 +701,14 @@ pub(crate) fn raw_input_from_walk_report(
         });
     }
 
-    let walk_hit_max_depth =
-        has_dir_at_max_depth && report.limit_reason == Some(WalkLimitReason::MaxDepth);
+    let report_hit_max_depth = report.limit_reason == Some(WalkLimitReason::MaxDepth);
+    let walk_hit_max_depth = report_hit_max_depth
+        && (effective_rel_max_depth == 0 || !dirs_at_effective_max_depth.is_empty());
+    let depth_limited_dirs = if walk_hit_max_depth {
+        dirs_at_effective_max_depth
+    } else {
+        BTreeSet::new()
+    };
     let walk_hit_max_entries = matches!(
         report.limit_reason,
         Some(WalkLimitReason::MaxEntries | WalkLimitReason::MaxScannedEntries)
@@ -650,6 +720,59 @@ pub(crate) fn raw_input_from_walk_report(
         walk_hit_max_depth,
         walk_hit_max_entries,
         broker_truncated: false,
-        depth_limited_dirs: BTreeSet::new(),
+        depth_limited_dirs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_platform_fs_safe::{WalkEntry, WalkReport};
+
+    use super::*;
+
+    #[test]
+    fn raw_input_from_walk_report_preserves_max_depth_when_scope_plus_depth_exceeds_walk_cap() {
+        let scope_segments: Vec<String> = (1..=20).map(|idx| format!("s{idx:02}")).collect();
+        let scope_str = scope_segments.join("/");
+        let subpath = RelativeResourcePath::parse(&scope_str).unwrap();
+
+        // Effective relative max depth is DEFAULT_WALK_MAX_DEPTH (32) - 20 = 12 < validated.max_depth (16).
+        let deep_rel_segments: Vec<String> = (1..=12).map(|idx| format!("d{idx:02}")).collect();
+        let deep_rel = deep_rel_segments.join("/");
+        let full_dir_path = format!("{scope_str}/{deep_rel}");
+
+        let report = WalkReport {
+            entries: vec![WalkEntry {
+                rel_path: full_dir_path,
+                file_type: EntryKind::Directory,
+                byte_len: 0,
+                modified_unix_secs: None,
+            }],
+            truncated: true,
+            limit_reason: Some(WalkLimitReason::MaxDepth),
+        };
+
+        let config = WorkspaceTreeConfig::default().with_max_depth(MAX_WORKSPACE_TREE_DEPTH_CAP);
+        let validated = ValidatedTreeConfig::from_config(&config).unwrap();
+        let raw = raw_input_from_walk_report(&report, &subpath, scope_str, &validated);
+
+        assert!(raw.walk_hit_max_depth);
+        assert!(raw.depth_limited_dirs.contains(&deep_rel));
+
+        let tree = assemble_workspace_tree(raw, &validated);
+        assert!(tree.truncated);
+        assert!(
+            tree.truncation_reasons
+                .contains(&TreeTruncationReason::MaxDepth)
+        );
+        let mut cursor = &tree.root;
+        for seg in &deep_rel_segments {
+            cursor = cursor
+                .children
+                .iter()
+                .find(|child| child.name == *seg)
+                .unwrap();
+        }
+        assert!(cursor.depth_limited);
     }
 }

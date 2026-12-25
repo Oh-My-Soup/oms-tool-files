@@ -74,8 +74,12 @@ pub(crate) fn render_tree_node(
         apply_line_cap(raw_lines, params.max_lines, &extra_notes, params.style);
 
     let formatted_lines = format_rendered_lines(&capped_lines, params.metadata);
-    let (rendered, hit_max_output_bytes) =
-        apply_max_output_bytes(&formatted_lines, params.max_output_bytes, params.style);
+    let (rendered, hit_max_output_bytes) = apply_max_output_bytes(
+        &formatted_lines,
+        params.max_lines,
+        params.max_output_bytes,
+        params.style,
+    );
     let rendered_bytes = rendered.len();
     let total_lines = if rendered.is_empty() {
         0
@@ -108,11 +112,16 @@ pub fn render_startup_workspace_tree(tree: &WorkspaceTree) -> String {
     let is_ascii = tree.render_style == TreeRenderStyle::Ascii;
     let depth_bound = if is_ascii { "<=" } else { "≤" };
     let dash = if is_ascii { "--" } else { "—" };
+    let order_label = if tree.ranked_by_mtime {
+        "newest mtime first"
+    } else {
+        "lexical order"
+    };
 
     let mut lines = vec![
         "<workspace-tree>".to_owned(),
         format!(
-            "Working-directory layout (root: {}): newest mtime first; depth {depth_bound} {}.",
+            "Working-directory layout (root: {}): {order_label}; depth {depth_bound} {}.",
             sanitize_display_name(&tree.root_label),
             tree.max_depth
         ),
@@ -129,7 +138,7 @@ pub fn render_startup_workspace_tree(tree: &WorkspaceTree) -> String {
 
 /// Sanitize an untrusted filesystem name into a single-line, control-character-free display string
 /// bounded to [`MAX_DISPLAY_NAME_BYTES`] (`CS-37`).
-pub(crate) fn sanitize_display_name(raw: &str) -> String {
+fn sanitize_display_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_DISPLAY_NAME_BYTES));
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -584,6 +593,7 @@ fn format_rendered_lines(lines: &[RenderedLine], metadata: TreeMetadataMode) -> 
 
 fn apply_max_output_bytes(
     lines: &[String],
+    max_lines: Option<usize>,
     max_output_bytes: usize,
     style: TreeRenderStyle,
 ) -> (String, bool) {
@@ -601,54 +611,72 @@ fn apply_max_output_bytes(
         TreeRenderStyle::Compact | TreeRenderStyle::Unicode => "…",
     };
 
+    let allow_multiple_lines = max_lines != Some(1);
+
     if full_marker.len() <= max_output_bytes {
-        let budget_for_lines = max_output_bytes
-            .saturating_sub(full_marker.len())
-            .saturating_sub(1);
-        let mut kept = String::with_capacity(max_output_bytes);
-        let mut kept_any = false;
+        if let Some(budget_for_lines) =
+            max_output_bytes.checked_sub(full_marker.len().saturating_add(1))
+        {
+            if allow_multiple_lines {
+                let mut kept = String::with_capacity(max_output_bytes);
+                let mut kept_any = false;
 
-        for line in lines {
-            let needed = if kept_any {
-                line.len().saturating_add(1)
-            } else {
-                line.len()
-            };
-            if kept.len().saturating_add(needed) > budget_for_lines {
-                break;
-            }
-            if kept_any {
-                kept.push('\n');
-            }
-            kept.push_str(line);
-            kept_any = true;
-        }
+                for line in lines {
+                    let needed = if kept_any {
+                        line.len().saturating_add(1)
+                    } else {
+                        line.len()
+                    };
+                    if kept.len().saturating_add(needed) > budget_for_lines {
+                        break;
+                    }
+                    if kept_any {
+                        kept.push('\n');
+                    }
+                    kept.push_str(line);
+                    kept_any = true;
+                }
 
-        if kept_any {
-            kept.push('\n');
-            kept.push_str(full_marker);
-            return (kept, true);
-        }
+                if kept_any {
+                    kept.push('\n');
+                    kept.push_str(full_marker);
+                    return (kept, true);
+                }
 
-        if budget_for_lines > 0 {
-            if let Some(first_line) = lines.first() {
-                let prefix = truncate_utf8_prefix(first_line, budget_for_lines);
-                if !prefix.is_empty() {
-                    return (format!("{prefix}\n{full_marker}"), true);
+                if budget_for_lines > 0 {
+                    if let Some(first_line) = lines.first() {
+                        let prefix = truncate_utf8_prefix(first_line, budget_for_lines);
+                        if !prefix.is_empty() {
+                            return (format!("{prefix}\n{full_marker}"), true);
+                        }
+                    }
+                }
+            } else if budget_for_lines > 0 {
+                if let Some(first_line) = lines.first() {
+                    let prefix = truncate_utf8_prefix(first_line, budget_for_lines);
+                    if !prefix.is_empty() {
+                        return (format!("{prefix} {full_marker}"), true);
+                    }
                 }
             }
         }
         return (full_marker.to_owned(), true);
     }
 
+    let fallback_source = if allow_multiple_lines {
+        full.as_str()
+    } else {
+        lines.first().map_or("", String::as_str)
+    };
+
     if short_marker.len() <= max_output_bytes {
         let prefix_budget = max_output_bytes.saturating_sub(short_marker.len());
-        let prefix = truncate_utf8_prefix(&full, prefix_budget);
+        let prefix = truncate_utf8_prefix(fallback_source, prefix_budget);
         return (format!("{prefix}{short_marker}"), true);
     }
 
     (
-        truncate_utf8_prefix(&full, max_output_bytes).to_owned(),
+        truncate_utf8_prefix(fallback_source, max_output_bytes).to_owned(),
         true,
     )
 }
@@ -662,4 +690,126 @@ fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
         end = end.saturating_sub(1);
     }
     text.get(..end).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_max_output_bytes_respects_exact_marker_budget_with_empty_first_line() {
+        for style in [
+            TreeRenderStyle::Ascii,
+            TreeRenderStyle::Compact,
+            TreeRenderStyle::Unicode,
+        ] {
+            let full_marker_len = match style {
+                TreeRenderStyle::Ascii => "[...truncated: max_output_bytes...]".len(),
+                TreeRenderStyle::Compact | TreeRenderStyle::Unicode => {
+                    "[…truncated: max_output_bytes…]".len()
+                }
+            };
+            let lines = vec![String::new(), "a".repeat(200)];
+
+            let (exact, truncated_exact) =
+                apply_max_output_bytes(&lines, None, full_marker_len, style);
+            assert!(truncated_exact);
+            assert!(
+                exact.len() <= full_marker_len,
+                "style {style:?} exceeded exact marker budget {full_marker_len}: {} bytes ({exact:?})",
+                exact.len()
+            );
+
+            let (plus_one, truncated_plus_one) =
+                apply_max_output_bytes(&lines, None, full_marker_len + 1, style);
+            assert!(truncated_plus_one);
+            assert!(
+                plus_one.len() <= full_marker_len + 1,
+                "style {style:?} exceeded marker+1 budget: {} bytes",
+                plus_one.len()
+            );
+        }
+    }
+
+    #[test]
+    fn apply_max_output_bytes_respects_single_line_cap_when_line_exceeds_byte_budget() {
+        let unicode_line = "日本語_".repeat(30);
+        let ascii_line = "x".repeat(120);
+
+        for style in [TreeRenderStyle::Ascii, TreeRenderStyle::Compact] {
+            let full_marker_len = match style {
+                TreeRenderStyle::Ascii => "[...truncated: max_output_bytes...]".len(),
+                TreeRenderStyle::Compact | TreeRenderStyle::Unicode => {
+                    "[…truncated: max_output_bytes…]".len()
+                }
+            };
+            for line in [&ascii_line, &unicode_line] {
+                let lines = vec![line.clone()];
+                for budget in [
+                    full_marker_len + 12,
+                    full_marker_len + 2,
+                    full_marker_len + 1,
+                    full_marker_len,
+                    10,
+                    2,
+                    1,
+                ] {
+                    let (rendered, truncated) =
+                        apply_max_output_bytes(&lines, Some(1), budget, style);
+                    assert!(truncated);
+                    assert!(
+                        rendered.len() <= budget,
+                        "budget {budget} exceeded: {} bytes ({rendered:?})",
+                        rendered.len()
+                    );
+                    assert!(
+                        rendered.lines().count() <= 1,
+                        "max_lines=Some(1) violated for budget {budget}: {rendered:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_startup_workspace_tree_reflects_lexical_order_when_unranked_by_mtime() {
+        let base_root = WorkspaceTreeNode {
+            name: ".".to_owned(),
+            relative_path: String::new(),
+            kind: WorkspaceTreeEntryKind::Directory,
+            byte_size: 0,
+            modified_unix_ms: None,
+            depth: 0,
+            children: Vec::new(),
+            omitted_children: 0,
+            depth_limited: false,
+            has_preserved_oldest: false,
+        };
+        let lexical_compact = WorkspaceTree {
+            root_label: ".".to_owned(),
+            max_depth: 3,
+            render_style: TreeRenderStyle::Compact,
+            root: base_root.clone(),
+            rendered: ".\n  - a.rs".to_owned(),
+            total_entries: 1,
+            discovered_entries: 1,
+            total_lines: 2,
+            rendered_bytes: 10,
+            truncated: false,
+            truncation_reasons: Vec::new(),
+            ranked_by_mtime: false,
+        };
+        let prompt = render_startup_workspace_tree(&lexical_compact);
+        assert!(prompt.contains("lexical order; depth ≤ 3."));
+        assert!(!prompt.contains("newest mtime first"));
+
+        let lexical_ascii = WorkspaceTree {
+            render_style: TreeRenderStyle::Ascii,
+            ..lexical_compact
+        };
+        let ascii_prompt = render_startup_workspace_tree(&lexical_ascii);
+        assert!(ascii_prompt.is_ascii());
+        assert!(ascii_prompt.contains("lexical order; depth <= 3."));
+        assert!(!ascii_prompt.contains("newest mtime first"));
+    }
 }

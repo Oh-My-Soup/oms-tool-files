@@ -19,7 +19,7 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_platform_fs_safe::SafeDir;
+use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, SafeDir, WalkLimitReason};
 use oms_sdk::{
     HostFsListRequest, SdkError, Tool, ToolExecutionContext, fs_grant::authorize_fs_glob,
 };
@@ -28,7 +28,9 @@ use serde::Deserialize;
 use crate::{
     DEFAULT_ROOT_HANDLE, extract_fencing_epochs,
     glob::is_fs_glob_unsupported,
-    glob_filter::{AuthorizedWalkParams, strip_scope_prefix, walk_confined_authorized},
+    glob_filter::{
+        AuthorizedWalkParams, has_hidden_component, strip_scope_prefix, walk_confined_authorized,
+    },
     resolve_root_handle, workspace_read,
     workspace_tree::{
         DEFAULT_WORKSPACE_TREE_MAX_DEPTH, DEFAULT_WORKSPACE_TREE_MAX_ENTRIES,
@@ -406,25 +408,43 @@ impl Tool for WorkspaceTreeTool {
             ));
         }
 
+        enforce_tree_grants(&invocation, &root_handle, &relative_path, &validated)?;
+
         let registered_local = self.confined_roots.get(&root_handle);
         let tree = match registered_local {
-            Some(local) if local.mode == ConfinedRootMode::Direct => {
-                authorize_local_tree(&invocation, &ctx, &broker_req, &validated).await?;
+            Some(local) if local.mode == ConfinedRootMode::Direct || validated.max_depth <= 1 => {
+                authorize_local_tree(&ctx, &broker_req).await?;
                 run_local_confined_tree(&ctx, &local.dir, &broker_req, &validated).await?
             }
             Some(local) => {
-                // `FallbackWhenUnsupported`: hit `HostCapProxy::fs_glob` first so broker policy
-                // denials and stale fencing epochs are never bypassed (`R13`, `B3`, `CS-34`).
-                match try_broker_glob_tree(&ctx, &broker_req, &validated).await {
+                // `FallbackWhenUnsupported` with `max_depth > 1`: hit `HostCapProxy::fs_glob`
+                // first so broker policy denials and stale fencing epochs are never bypassed
+                // (`R13`, `B3`, `CS-34`).
+                match try_broker_glob_tree(
+                    &ctx,
+                    &broker_req,
+                    &validated,
+                    &invocation.granted_capabilities,
+                )
+                .await
+                {
                     Ok(built) => built,
                     Err(err) if is_fs_glob_unsupported(&err) => {
-                        authorize_local_tree(&invocation, &ctx, &broker_req, &validated).await?;
+                        authorize_local_tree(&ctx, &broker_req).await?;
                         run_local_confined_tree(&ctx, &local.dir, &broker_req, &validated).await?
                     }
                     Err(err) => return Err(err),
                 }
             }
-            None => run_broker_tree(&ctx, &broker_req, &validated).await?,
+            None => {
+                run_broker_tree(
+                    &ctx,
+                    &broker_req,
+                    &validated,
+                    &invocation.granted_capabilities,
+                )
+                .await?
+            }
         };
 
         ctx.progress
@@ -498,26 +518,32 @@ fn flatten_tree_entries(node: &WorkspaceTreeNode, cap: usize, out: &mut Vec<serd
     }
 }
 
-async fn authorize_local_tree(
+fn enforce_tree_grants(
     invocation: &ToolInvocation,
-    ctx: &ToolExecutionContext,
-    req: &BrokeredWorkspaceTreeRequest,
+    root_handle: &ResourceHandleId,
+    relative_path: &RelativeResourcePath,
     validated: &ValidatedTreeConfig,
 ) -> Result<(), SdkError> {
     if !invocation.granted_capabilities.is_empty()
         && !authorize_fs_glob(
             &invocation.granted_capabilities,
-            &req.root_handle,
-            &req.relative_path,
+            root_handle,
+            relative_path,
             validated.max_depth > 1,
         )
     {
         return Err(SdkError::CapabilityDenied(format!(
-            "tree under `{}` on root `{}` denied by granted capabilities",
-            req.relative_path.as_str(),
-            req.root_handle
+            "tree under `{}` on root `{root_handle}` denied by granted capabilities",
+            relative_path.as_str()
         )));
     }
+    Ok(())
+}
+
+async fn authorize_local_tree(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+) -> Result<(), SdkError> {
     ctx.host_caps
         .fs_list(HostFsListRequest {
             root_handle: req.root_handle.clone(),
@@ -538,13 +564,19 @@ async fn run_local_confined_tree(
     validated: &ValidatedTreeConfig,
 ) -> Result<WorkspaceTree, SdkError> {
     validate_safe_dir_scope(safe_dir, &req.relative_path)?;
+    let scope_depth = if req.relative_path.is_root() {
+        0
+    } else {
+        req.relative_path.segments().count()
+    };
     let root_label = if req.relative_path.is_root() {
         ".".to_owned()
     } else {
         req.relative_path.as_str().to_owned()
     };
 
-    let walk_excludes = validated.walk_exclude_patterns(req.relative_path.is_root());
+    let walk_include_hidden = validated.walk_include_hidden(&req.relative_path);
+    let walk_excludes = validated.walk_exclude_patterns(&req.relative_path);
 
     if validated.max_depth == 0 {
         let probe_report = walk_confined_authorized(
@@ -554,9 +586,9 @@ async fn run_local_confined_tree(
                 root_handle: &req.root_handle,
                 scope_dir: &req.relative_path,
                 exclude_patterns: &walk_excludes,
-                include_hidden: validated.include_hidden,
+                include_hidden: walk_include_hidden,
                 respect_gitignore: validated.respect_gitignore,
-                max_entries: 64,
+                max_entries: scope_depth.saturating_add(64),
                 max_depth_below_scope: Some(1),
                 epochs: req.epochs(),
             },
@@ -566,15 +598,26 @@ async fn run_local_confined_tree(
             let Some(rel) = strip_scope_prefix(&req.relative_path, &entry.rel_path) else {
                 return false;
             };
+            if !validated.include_hidden && has_hidden_component(rel) {
+                return false;
+            }
             let kind = WorkspaceTreeEntryKind::from_walk_kind(entry.file_type);
             !validated.is_excluded(rel, kind)
         });
+        let walk_hit_max_depth = has_visible_children
+            || (scope_depth >= DEFAULT_WALK_MAX_DEPTH
+                && probe_report.limit_reason == Some(WalkLimitReason::MaxDepth));
+        let walk_hit_max_entries = !has_visible_children
+            && matches!(
+                probe_report.limit_reason,
+                Some(WalkLimitReason::MaxEntries | WalkLimitReason::MaxScannedEntries)
+            );
         return Ok(assemble_workspace_tree(
             RawTreeInput {
                 root_label,
                 entries: Vec::new(),
-                walk_hit_max_depth: has_visible_children,
-                walk_hit_max_entries: false,
+                walk_hit_max_depth,
+                walk_hit_max_entries,
                 broker_truncated: false,
                 depth_limited_dirs: BTreeSet::new(),
             },
@@ -589,7 +632,7 @@ async fn run_local_confined_tree(
             root_handle: &req.root_handle,
             scope_dir: &req.relative_path,
             exclude_patterns: &walk_excludes,
-            include_hidden: validated.include_hidden,
+            include_hidden: walk_include_hidden,
             respect_gitignore: validated.respect_gitignore,
             max_entries: MAX_TREE_WALK_SCAN_ENTRIES,
             max_depth_below_scope: Some(validated.max_depth),
