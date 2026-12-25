@@ -455,7 +455,7 @@ fn format_glob_text(
     match truncation {
         Some(GlobTruncationReason::BrokerTruncated) => {
             lines.push(format!(
-                "[Partial results: showing {returned_count} entries from a truncated broker scan (truncated: broker_truncated); newer files or matches after exclusions may be omitted — narrow `path` or `pattern`]"
+                "[Partial results: showing {returned_count} entries from a truncated broker scan (truncated: broker_truncated); newer files or matches after exclusions may be omitted; narrow `path` or `pattern`]"
             ));
         }
         Some(GlobTruncationReason::MaxResults) => {
