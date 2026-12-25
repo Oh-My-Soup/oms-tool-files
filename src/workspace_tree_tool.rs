@@ -21,7 +21,8 @@ use oms_contracts::{
 };
 use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, SafeDir, WalkLimitReason};
 use oms_sdk::{
-    HostFsListRequest, SdkError, Tool, ToolExecutionContext, fs_grant::authorize_fs_glob,
+    HostFsListRequest, SdkError, Tool, ToolExecutionContext,
+    fs_grant::{authorize_fs_glob, authorize_fs_list},
 };
 use serde::Deserialize;
 
@@ -521,18 +522,23 @@ fn enforce_tree_grants(
     relative_path: &RelativeResourcePath,
     validated: &ValidatedTreeConfig,
 ) -> Result<(), SdkError> {
-    if !invocation.granted_capabilities.is_empty()
-        && !authorize_fs_glob(
-            &invocation.granted_capabilities,
-            root_handle,
-            relative_path,
-            validated.max_depth > 1,
-        )
-    {
-        return Err(SdkError::CapabilityDenied(format!(
-            "tree under `{}` on root `{root_handle}` denied by granted capabilities",
-            relative_path.as_str()
-        )));
+    if !invocation.granted_capabilities.is_empty() {
+        let authorized = if validated.max_depth <= 1 {
+            authorize_fs_list(&invocation.granted_capabilities, root_handle, relative_path)
+        } else {
+            authorize_fs_glob(
+                &invocation.granted_capabilities,
+                root_handle,
+                relative_path,
+                true,
+            )
+        };
+        if !authorized {
+            return Err(SdkError::CapabilityDenied(format!(
+                "tree under `{}` on root `{root_handle}` denied by granted capabilities",
+                relative_path.as_str()
+            )));
+        }
     }
     Ok(())
 }

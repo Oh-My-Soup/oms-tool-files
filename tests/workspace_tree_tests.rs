@@ -32,8 +32,8 @@ use oms_sdk::{
     fs_grant::{authorize_fs_glob, authorize_fs_list, authorize_fs_read, authorize_fs_stat},
 };
 use oms_tool_files::{
-    BrokeredWorkspaceTreeRequest, DEFAULT_ROOT_HANDLE, TreeMetadataMode, TreeRenderStyle,
-    TreeSortOrder, TreeTruncationReason, WORKSPACE_TREE_TOOL_ID, WorkspaceTree,
+    BrokeredWorkspaceTreeRequest, DEFAULT_ROOT_HANDLE, GlobFilterSet, TreeMetadataMode,
+    TreeRenderStyle, TreeSortOrder, TreeTruncationReason, WORKSPACE_TREE_TOOL_ID, WorkspaceTree,
     WorkspaceTreeConfig, WorkspaceTreeEntryKind, WorkspaceTreeTool, build_workspace_tree,
     build_workspace_tree_scoped, build_workspace_tree_via_broker, format_byte_size,
     format_unix_ms_utc, render_startup_workspace_tree,
@@ -3109,4 +3109,212 @@ async fn workspace_tree_exclude_patterns_preserve_dir_only_and_reject_bare_slash
             );
         }
     }
+}
+
+#[tokio::test]
+async fn workspace_tree_broker_list_mode_honors_root_and_ancestor_gitignore_rules_in_subpaths() {
+    let dir = TempWorkspace::new("broker-ancestor-gitignore");
+    fs::write(
+        dir.path().join(".gitignore"),
+        "*.log\npkg/secret.txt\nignored_tree/\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+    fs::write(dir.path().join("pkg/.gitignore"), "sub/drop.rs\n*.tmp\n").unwrap();
+    fs::write(dir.path().join("pkg/keep.rs"), "pub fn keep() {}\n").unwrap();
+    fs::write(dir.path().join("pkg/secret.txt"), "top-secret\n").unwrap();
+    fs::write(dir.path().join("pkg/app.log"), "noise\n").unwrap();
+    fs::write(dir.path().join("pkg/sub/ok.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(dir.path().join("pkg/sub/debug.log"), "noise\n").unwrap();
+    fs::write(dir.path().join("pkg/sub/drop.rs"), "dropped\n").unwrap();
+    fs::write(dir.path().join("pkg/sub/cache.tmp"), "tmp\n").unwrap();
+
+    fs::create_dir_all(dir.path().join("only_ignored")).unwrap();
+    fs::write(dir.path().join("only_ignored/only.log"), "noise\n").unwrap();
+
+    fs::create_dir_all(dir.path().join("ignored_tree")).unwrap();
+    fs::write(dir.path().join("ignored_tree/nested.rs"), "ignored\n").unwrap();
+
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+    let direct_tool = WorkspaceTreeTool::new().with_direct_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let broker_tool = WorkspaceTreeTool::new();
+    let list_broker = Arc::new(ConfinedListReadBroker::new("workspace", 17, dir.path()));
+
+    // 1. Shallow `max_depth: 1` under `pkg` honors root `.gitignore` (`*.log`, `pkg/secret.txt`).
+    let shallow_pkg_args = serde_json::json!({ "path": "pkg", "max_depth": 1 });
+    let direct_shallow = direct_tool
+        .execute(
+            make_invocation(shallow_pkg_args.clone(), 17),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    let broker_shallow = broker_tool
+        .execute(
+            make_invocation(shallow_pkg_args, 17),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    for out in [&direct_shallow, &broker_shallow] {
+        let text = text_of(out);
+        assert!(text.contains("keep.rs"), "expected keep.rs in:\n{text}");
+        assert!(text.contains("sub/"), "expected sub/ in:\n{text}");
+        assert!(!text.contains("secret.txt"), "secret.txt leaked:\n{text}");
+        assert!(!text.contains("app.log"), "app.log leaked:\n{text}");
+    }
+
+    // 2. Deep recursive `fs_list` fallback under `pkg/sub` honors BOTH root and `pkg/.gitignore`.
+    let sub_args = serde_json::json!({ "path": "pkg/sub", "max_depth": 4 });
+    let direct_sub = direct_tool
+        .execute(
+            make_invocation(sub_args.clone(), 17),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    let broker_sub = broker_tool
+        .execute(make_invocation(sub_args, 17), make_ctx(list_broker.clone()))
+        .await
+        .unwrap();
+    for out in [&direct_sub, &broker_sub] {
+        let text = text_of(out);
+        assert!(text.contains("ok.rs"), "expected ok.rs in:\n{text}");
+        assert!(!text.contains("debug.log"), "debug.log leaked:\n{text}");
+        assert!(!text.contains("drop.rs"), "drop.rs leaked:\n{text}");
+        assert!(!text.contains("cache.tmp"), "cache.tmp leaked:\n{text}");
+    }
+
+    // 3. `max_depth: 0` on a subdirectory containing only root-gitignored files is NOT truncated.
+    let zero_args = serde_json::json!({ "path": "only_ignored", "max_depth": 0 });
+    let direct_zero = direct_tool
+        .execute(
+            make_invocation(zero_args.clone(), 17),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    let broker_zero = broker_tool
+        .execute(
+            make_invocation(zero_args, 17),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct_zero.details_json["truncated"], false);
+    assert_eq!(broker_zero.details_json["truncated"], false);
+
+    // 4. Targeting a directory ignored by root `.gitignore` yields an empty non-truncated tree.
+    let ignored_dir_args = serde_json::json!({ "path": "ignored_tree", "max_depth": 2 });
+    let direct_ignored = direct_tool
+        .execute(
+            make_invocation(ignored_dir_args.clone(), 17),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    let broker_ignored = broker_tool
+        .execute(make_invocation(ignored_dir_args, 17), make_ctx(list_broker))
+        .await
+        .unwrap();
+    assert_eq!(direct_ignored.details_json["total_entries"], 0);
+    assert_eq!(broker_ignored.details_json["total_entries"], 0);
+    assert_eq!(direct_ignored.details_json["truncated"], false);
+    assert_eq!(broker_ignored.details_json["truncated"], false);
+}
+
+#[tokio::test]
+async fn workspace_tree_rejects_invalid_glob_ranges_and_nfa_overflow_and_handles_long_scoped_excludes()
+ {
+    let dir = TempWorkspace::new("glob-parity-validation");
+    fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+    fs::write(dir.path().join("pkg/sub/keep.rs"), "pub fn keep() {}\n").unwrap();
+    fs::write(dir.path().join("pkg/sub/other.txt"), "text\n").unwrap();
+
+    let safe_dir = Arc::new(SafeDir::open(dir.path()).unwrap());
+    let direct_tool = WorkspaceTreeTool::new().with_direct_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let broker_tool = WorkspaceTreeTool::new();
+    let list_broker = Arc::new(ConfinedListReadBroker::new("workspace", 19, dir.path()));
+
+    let over_complex_nfa = "*a".repeat(1640);
+    let max_bytes_over_nfa = "a".repeat(4096);
+    for bad_pat in [
+        "[z-a]",
+        "pkg/[9-0].rs",
+        over_complex_nfa.as_str(),
+        max_bytes_over_nfa.as_str(),
+    ] {
+        assert!(
+            matches!(
+                GlobFilterSet::parse(Some(bad_pat), None, None),
+                Err(SdkError::InvalidArgument(_))
+            ),
+            "GlobFilterSet::parse must reject `{}`",
+            bad_pat.get(..32).unwrap_or(bad_pat)
+        );
+        let cfg = WorkspaceTreeConfig::default().with_exclude_patterns(vec![bad_pat.to_owned()]);
+        assert!(matches!(
+            build_workspace_tree(&safe_dir, &cfg),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        let args = serde_json::json!({ "path": "pkg/sub", "exclude": [bad_pat] });
+        assert!(matches!(
+            broker_tool.invocation_capabilities(&args),
+            Err(SdkError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            direct_tool
+                .execute(
+                    make_invocation(args.clone(), 19),
+                    make_ctx(list_broker.clone())
+                )
+                .await,
+            Err(SdkError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            broker_tool
+                .execute(make_invocation(args, 19), make_ctx(list_broker.clone()))
+                .await,
+            Err(SdkError::InvalidArgument(_))
+        ));
+    }
+
+    // Valid near-4096B exclude pattern whose `/pkg/sub/**/`-prefixed form exceeds 4096 bytes must
+    // still succeed consistently in scoped SafeDir, direct tool, and brokered modes.
+    let long_valid_exclude = format!("{}.bak", "a".repeat(4084));
+    assert!(long_valid_exclude.len() <= 4096);
+    let scoped_cfg =
+        WorkspaceTreeConfig::default().with_exclude_patterns(vec![long_valid_exclude.clone()]);
+    let scoped_tree = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse("pkg/sub").unwrap(),
+        &scoped_cfg,
+    )
+    .expect("valid long exclude pattern must succeed under scoped SafeDir");
+    assert!(scoped_tree.rendered.contains("keep.rs"));
+
+    let long_args = serde_json::json!({
+        "path": "pkg/sub",
+        "max_depth": 2,
+        "exclude": [long_valid_exclude]
+    });
+    let direct_out = direct_tool
+        .execute(
+            make_invocation(long_args.clone(), 19),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .expect("direct tool must accept valid long exclude pattern under subpath");
+    let broker_out = broker_tool
+        .execute(make_invocation(long_args, 19), make_ctx(list_broker))
+        .await
+        .expect("broker tool must accept valid long exclude pattern under subpath");
+    assert!(text_of(&direct_out).contains("keep.rs"));
+    assert!(text_of(&broker_out).contains("keep.rs"));
 }

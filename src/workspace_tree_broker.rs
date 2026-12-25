@@ -287,11 +287,18 @@ async fn run_broker_list_tree(
     let mut list_calls: usize = 0;
 
     let mut gitignore_rules: Vec<SimpleGitignoreRule> = Vec::new();
+    let scope_gitignored = if validated.respect_gitignore && !req.relative_path.is_root() {
+        load_ancestor_broker_gitignore_rules(ctx, req, granted_capabilities, &mut gitignore_rules)
+            .await?
+    } else {
+        false
+    };
+    let ancestor_gitignore_len = gitignore_rules.len();
     let mut stack = vec![BrokerListFrame {
         scope_rel: String::new(),
         full_rel: req.relative_path.clone(),
         depth: 0,
-        prev_gitignore_len: 0,
+        prev_gitignore_len: ancestor_gitignore_len,
     }];
 
     while let Some(frame) = stack.pop() {
@@ -328,6 +335,10 @@ async fn run_broker_list_tree(
             })
             .await?;
 
+        if scope_gitignored {
+            break;
+        }
+
         if resp.truncated {
             broker_truncated = true;
         }
@@ -342,7 +353,6 @@ async fn run_broker_list_tree(
                 ctx,
                 req,
                 &frame.full_rel,
-                &frame.scope_rel,
                 granted_capabilities,
                 &mut gitignore_rules,
             )
@@ -375,6 +385,11 @@ async fn run_broker_list_tree(
             } else {
                 format!("{}/{}", frame.scope_rel, dir_entry.name)
             };
+            let full_entry_rel = if req.relative_path.is_root() {
+                rel_under_scope.clone()
+            } else {
+                format!("{}/{rel_under_scope}", req.relative_path.as_str())
+            };
             let kind = if dir_entry.is_dir {
                 WorkspaceTreeEntryKind::Directory
             } else {
@@ -386,7 +401,7 @@ async fn run_broker_list_tree(
             if validated.respect_gitignore
                 && is_gitignored(
                     &gitignore_rules,
-                    &rel_under_scope,
+                    &full_entry_rel,
                     &dir_entry.name,
                     dir_entry.is_dir,
                 )
@@ -419,20 +434,13 @@ async fn run_broker_list_tree(
                 if child_depth >= validated.max_depth {
                     walk_hit_max_depth = true;
                     depth_limited_dirs.insert(rel_under_scope);
-                } else {
-                    let full_child_str = if req.relative_path.is_root() {
-                        rel_under_scope.clone()
-                    } else {
-                        format!("{}/{rel_under_scope}", req.relative_path.as_str())
-                    };
-                    if let Ok(full_child) = RelativeResourcePath::parse(&full_child_str) {
-                        child_dirs.push(BrokerListFrame {
-                            scope_rel: rel_under_scope,
-                            full_rel: full_child,
-                            depth: child_depth,
-                            prev_gitignore_len: rules_len_for_children,
-                        });
-                    }
+                } else if let Ok(full_child) = RelativeResourcePath::parse(&full_entry_rel) {
+                    child_dirs.push(BrokerListFrame {
+                        scope_rel: rel_under_scope,
+                        full_rel: full_child,
+                        depth: child_depth,
+                        prev_gitignore_len: rules_len_for_children,
+                    });
                 }
             }
         }
@@ -617,11 +625,103 @@ impl SimpleGitignoreRule {
     }
 }
 
+/// Load `.gitignore` files from workspace root and each strict ancestor directory above
+/// `req.relative_path`, returning `Ok(true)` if an ancestor `.gitignore` ignores `req.relative_path`
+/// itself or one of its ancestor directories.
+async fn load_ancestor_broker_gitignore_rules(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    granted_capabilities: &[CapabilitySpec],
+    out_rules: &mut Vec<SimpleGitignoreRule>,
+) -> Result<bool, SdkError> {
+    let mut ancestor_prefix = String::new();
+    for segment in req.relative_path.segments() {
+        load_ancestor_gitignore_file(ctx, req, &ancestor_prefix, granted_capabilities, out_rules)
+            .await?;
+        let next_dir = if ancestor_prefix.is_empty() {
+            segment.to_owned()
+        } else {
+            format!("{ancestor_prefix}/{segment}")
+        };
+        if is_gitignored(out_rules, &next_dir, segment, true) {
+            return Ok(true);
+        }
+        ancestor_prefix = next_dir;
+    }
+    Ok(false)
+}
+
+async fn load_ancestor_gitignore_file(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    dir_full_rel: &str,
+    granted_capabilities: &[CapabilitySpec],
+    out_rules: &mut Vec<SimpleGitignoreRule>,
+) -> Result<(), SdkError> {
+    if out_rules.len() >= MAX_BROKER_GITIGNORE_RULES {
+        return Ok(());
+    }
+    if ctx.cancel.is_cancelled() {
+        return Err(SdkError::Cancelled(
+            "tree cancelled while loading ancestor `.gitignore` rules".into(),
+        ));
+    }
+    let gitignore_str = if dir_full_rel.is_empty() {
+        ".gitignore".to_owned()
+    } else {
+        format!("{dir_full_rel}/.gitignore")
+    };
+    let Ok(gitignore_path) = RelativeResourcePath::parse(&gitignore_str) else {
+        return Ok(());
+    };
+    if !granted_capabilities.is_empty()
+        && !authorize_fs_read(
+            granted_capabilities,
+            &req.root_handle,
+            &gitignore_path,
+            u64::from(MAX_BROKER_GITIGNORE_BYTES),
+        )
+    {
+        return Ok(());
+    }
+
+    let resp = match ctx
+        .host_caps
+        .fs_read(HostFsReadRequest {
+            root_handle: req.root_handle.clone(),
+            relative_path: gitignore_path,
+            offset: 0,
+            max_bytes: MAX_BROKER_GITIGNORE_BYTES,
+            lease_epoch: req.lease_epoch,
+            policy_epoch: req.policy_epoch,
+            capability_epoch: req.capability_epoch,
+        })
+        .await
+    {
+        Ok(resp) => resp,
+        Err(SdkError::NotFound(_) | SdkError::CapabilityDenied(_)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    let Ok(text) = std::str::from_utf8(&resp.content) else {
+        return Ok(());
+    };
+    let prefix_opt = (!dir_full_rel.is_empty()).then_some(dir_full_rel);
+    for line in text.lines() {
+        if out_rules.len() >= MAX_BROKER_GITIGNORE_RULES {
+            break;
+        }
+        if let Some(rule) = SimpleGitignoreRule::parse(line, prefix_opt) {
+            out_rules.push(rule);
+        }
+    }
+    Ok(())
+}
+
 async fn load_broker_gitignore_rules(
     ctx: &ToolExecutionContext,
     req: &BrokeredWorkspaceTreeRequest,
     dir_full_rel: &RelativeResourcePath,
-    dir_scope_rel: &str,
     granted_capabilities: &[CapabilitySpec],
     out_rules: &mut Vec<SimpleGitignoreRule>,
 ) -> Result<(), SdkError> {
@@ -672,7 +772,7 @@ async fn load_broker_gitignore_rules(
     let Ok(text) = std::str::from_utf8(&resp.content) else {
         return Ok(());
     };
-    let prefix_opt = (!dir_scope_rel.is_empty()).then_some(dir_scope_rel);
+    let prefix_opt = (!dir_full_rel.is_root()).then_some(dir_full_rel.as_str());
     for line in text.lines() {
         if out_rules.len() >= MAX_BROKER_GITIGNORE_RULES {
             break;

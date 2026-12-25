@@ -20,6 +20,12 @@ pub const MAX_GLOB_PATTERN_BYTES: usize = 4096;
 /// Maximum number of glob / exclusion patterns accepted in one tool invocation (`CS-37`).
 pub const MAX_GLOB_PATTERNS_COUNT: usize = 64;
 
+/// Maximum brace nesting depth `{a,{b,c}}` allowed in a glob pattern (matches `oms-platform-fs-safe`).
+const MAX_GLOB_BRACE_DEPTH: usize = 16;
+
+/// Maximum Thompson NFA states allowed for a compiled glob pattern (matches `oms-platform-fs-safe`).
+const MAX_GLOB_NFA_STATES: usize = 8_192;
+
 /// Maximum top-level directory entries inspected when building sibling exclusions for a
 /// scoped confined subdirectory walk.
 const MAX_TOP_LEVEL_SIBLING_EXCLUSIONS: usize = 4096;
@@ -104,7 +110,12 @@ impl GlobFilterSet {
             return "**/*".to_owned();
         }
         if !normalized.contains('/') && normalized != "**" {
-            format!("**/{normalized}")
+            let expanded = format!("**/{normalized}");
+            if expanded.len() <= MAX_GLOB_PATTERN_BYTES {
+                expanded
+            } else {
+                "**/*".to_owned()
+            }
         } else {
             normalized.to_owned()
         }
@@ -277,7 +288,14 @@ fn normalize_glob_pattern_str(pattern: &str) -> &str {
     parse_exclude_shape(pattern).core
 }
 
-/// Validate glob syntax and byte bounds fail-closed (`CS-34`, `CS-37`).
+/// Returns `true` when `pattern` fits within `oms_platform_fs_safe::walk_confined`'s byte,
+/// syntax, brace-depth, character-range, and Thompson NFA state limits.
+pub(crate) fn is_walk_compatible_glob_pattern(pattern: &str) -> bool {
+    validate_glob_pattern(pattern).is_ok()
+}
+
+/// Validate glob syntax, character-class ranges, and Thompson NFA complexity bounds fail-closed,
+/// matching `oms_platform_fs_safe::walk_confined` (`CS-34`, `CS-37`).
 fn validate_glob_pattern(pattern: &str) -> Result<(), SdkError> {
     if pattern.is_empty() {
         return Err(SdkError::InvalidArgument(
@@ -307,67 +325,246 @@ fn validate_glob_pattern(pattern: &str) -> Result<(), SdkError> {
         )));
     }
 
-    // Verify balanced brackets/braces and no trailing escape against the normalized core pattern
-    // (catching slash-after-backslash inputs such as `foo\/` consistently with `walk_confined`).
-    let mut chars = normalized.chars().peekable();
-    let mut brace_depth: usize = 0;
-    let mut in_class = false;
-    let mut class_first = false;
+    // Validate syntax and NFA state budget against the normalized core pattern (matching
+    // `oms_platform_fs_safe::walk::glob::GlobNfa::compile` including reversed ranges and state cap).
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut cursor: usize = 0;
+    let mut state_count: usize = 0;
+    validate_glob_sequence(&chars, &mut cursor, false, 0, &mut state_count, pattern)?;
+    if cursor != chars.len() {
+        return Err(SdkError::InvalidArgument(format!(
+            "malformed glob pattern `{pattern}`: unexpected trailing token"
+        )));
+    }
+    // Final accept `Match` state emitted by `GlobNfa::compile`.
+    reserve_nfa_states(&mut state_count, 1, pattern)?;
+    Ok(())
+}
 
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if chars.next().is_none() {
-                return Err(SdkError::InvalidArgument(format!(
-                    "malformed glob pattern `{pattern}`: trailing backslash"
-                )));
-            }
-            continue;
+fn reserve_nfa_states(
+    state_count: &mut usize,
+    needed: usize,
+    raw_pattern: &str,
+) -> Result<(), SdkError> {
+    let next = state_count.saturating_add(needed);
+    if next > MAX_GLOB_NFA_STATES {
+        return Err(SdkError::InvalidArgument(format!(
+            "glob pattern `{raw_pattern}` exceeds maximum NFA complexity limit ({MAX_GLOB_NFA_STATES} states)"
+        )));
+    }
+    *state_count = next;
+    Ok(())
+}
+
+fn validate_glob_sequence(
+    chars: &[char],
+    cursor: &mut usize,
+    stop_at_brace_delim: bool,
+    brace_depth: usize,
+    state_count: &mut usize,
+    raw_pattern: &str,
+) -> Result<(), SdkError> {
+    let mut has_fragment = false;
+    let mut at_segment_boundary = true;
+
+    while let Some(&ch) = chars.get(*cursor) {
+        if stop_at_brace_delim && matches!(ch, ',' | '}') {
+            break;
         }
-        if in_class {
-            if ch == ']' && !class_first {
-                in_class = false;
-            }
-            class_first = false;
-            continue;
+        if !stop_at_brace_delim && ch == '}' {
+            return Err(SdkError::InvalidArgument(format!(
+                "malformed glob pattern `{raw_pattern}`: unmatched `}}`"
+            )));
         }
-        match ch {
-            '[' => {
-                in_class = true;
-                class_first = true;
-                if matches!(chars.peek(), Some('!' | '^')) {
-                    let _ = chars.next();
-                }
-            }
-            '{' => {
-                brace_depth = brace_depth.saturating_add(1);
-                if brace_depth > 16 {
+        has_fragment = true;
+
+        at_segment_boundary = match ch {
+            '\\' => {
+                *cursor = cursor.saturating_add(1);
+                let Some(&escaped) = chars.get(*cursor) else {
                     return Err(SdkError::InvalidArgument(format!(
-                        "malformed glob pattern `{pattern}`: brace nesting exceeds limit"
-                    )));
-                }
-            }
-            '}' => {
-                let Some(next_depth) = brace_depth.checked_sub(1) else {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "malformed glob pattern `{pattern}`: unmatched `}}`"
+                        "malformed glob pattern `{raw_pattern}`: trailing backslash"
                     )));
                 };
-                brace_depth = next_depth;
+                *cursor = cursor.saturating_add(1);
+                reserve_nfa_states(state_count, 2, raw_pattern)?;
+                escaped == '/'
             }
-            _ => {}
+            '?' => {
+                *cursor = cursor.saturating_add(1);
+                reserve_nfa_states(state_count, 2, raw_pattern)?;
+                false
+            }
+            '*' => {
+                validate_glob_star(chars, cursor, at_segment_boundary, state_count, raw_pattern)?
+            }
+            '[' => {
+                validate_glob_class(chars, cursor, state_count, raw_pattern)?;
+                false
+            }
+            '{' => {
+                validate_glob_brace(chars, cursor, brace_depth, state_count, raw_pattern)?;
+                false
+            }
+            literal => {
+                *cursor = cursor.saturating_add(1);
+                reserve_nfa_states(state_count, 2, raw_pattern)?;
+                literal == '/'
+            }
+        };
+    }
+
+    if !has_fragment {
+        reserve_nfa_states(state_count, 1, raw_pattern)?;
+    }
+    Ok(())
+}
+
+fn validate_glob_star(
+    chars: &[char],
+    cursor: &mut usize,
+    at_segment_boundary: bool,
+    state_count: &mut usize,
+    raw_pattern: &str,
+) -> Result<bool, SdkError> {
+    let mut star_count: usize = 0;
+    while chars.get(*cursor) == Some(&'*') {
+        star_count = star_count.saturating_add(1);
+        *cursor = cursor.saturating_add(1);
+    }
+    if star_count == 1 {
+        reserve_nfa_states(state_count, 3, raw_pattern)?;
+        return Ok(false);
+    }
+    if at_segment_boundary && chars.get(*cursor) == Some(&'/') {
+        *cursor = cursor.saturating_add(1);
+        reserve_nfa_states(state_count, 6, raw_pattern)?;
+        return Ok(true);
+    }
+    reserve_nfa_states(state_count, 3, raw_pattern)?;
+    Ok(false)
+}
+
+fn validate_glob_class(
+    chars: &[char],
+    cursor: &mut usize,
+    state_count: &mut usize,
+    raw_pattern: &str,
+) -> Result<(), SdkError> {
+    // Consume '['.
+    *cursor = cursor.saturating_add(1);
+    if matches!(chars.get(*cursor), Some('!' | '^')) {
+        *cursor = cursor.saturating_add(1);
+    }
+
+    let mut range_count: usize = 0;
+    let mut first = true;
+    loop {
+        let Some(&ch) = chars.get(*cursor) else {
+            return Err(SdkError::InvalidArgument(format!(
+                "malformed glob pattern `{raw_pattern}`: unclosed `[`"
+            )));
+        };
+        if ch == ']' && !first {
+            *cursor = cursor.saturating_add(1);
+            break;
+        }
+        first = false;
+        let low = if ch == '\\' {
+            *cursor = cursor.saturating_add(1);
+            let Some(&escaped) = chars.get(*cursor) else {
+                return Err(SdkError::InvalidArgument(format!(
+                    "malformed glob pattern `{raw_pattern}`: trailing backslash"
+                )));
+            };
+            *cursor = cursor.saturating_add(1);
+            escaped
+        } else {
+            *cursor = cursor.saturating_add(1);
+            ch
+        };
+
+        let is_range = chars.get(*cursor) == Some(&'-')
+            && chars
+                .get(cursor.saturating_add(1))
+                .is_some_and(|next_ch| *next_ch != ']');
+        if is_range {
+            *cursor = cursor.saturating_add(1);
+            let Some(&high_raw) = chars.get(*cursor) else {
+                return Err(SdkError::InvalidArgument(format!(
+                    "malformed glob pattern `{raw_pattern}`: unclosed `[`"
+                )));
+            };
+            let high = if high_raw == '\\' {
+                *cursor = cursor.saturating_add(1);
+                let Some(&escaped) = chars.get(*cursor) else {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "malformed glob pattern `{raw_pattern}`: trailing backslash"
+                    )));
+                };
+                *cursor = cursor.saturating_add(1);
+                escaped
+            } else {
+                *cursor = cursor.saturating_add(1);
+                high_raw
+            };
+            if low > high {
+                return Err(SdkError::InvalidArgument(format!(
+                    "malformed glob pattern `{raw_pattern}`: reversed character range `{low}-{high}`"
+                )));
+            }
+        }
+        range_count = range_count.saturating_add(1);
+    }
+
+    if range_count == 0 {
+        return Err(SdkError::InvalidArgument(format!(
+            "malformed glob pattern `{raw_pattern}`: empty character class"
+        )));
+    }
+    reserve_nfa_states(state_count, 2, raw_pattern)?;
+    Ok(())
+}
+
+fn validate_glob_brace(
+    chars: &[char],
+    cursor: &mut usize,
+    brace_depth: usize,
+    state_count: &mut usize,
+    raw_pattern: &str,
+) -> Result<(), SdkError> {
+    if brace_depth >= MAX_GLOB_BRACE_DEPTH {
+        return Err(SdkError::InvalidArgument(format!(
+            "malformed glob pattern `{raw_pattern}`: brace nesting exceeds limit"
+        )));
+    }
+    let next_depth = brace_depth.saturating_add(1);
+    // Consume '{'.
+    *cursor = cursor.saturating_add(1);
+
+    let mut alternatives: usize = 0;
+    loop {
+        validate_glob_sequence(chars, cursor, true, next_depth, state_count, raw_pattern)?;
+        alternatives = alternatives.saturating_add(1);
+        match chars.get(*cursor) {
+            Some(',') => {
+                *cursor = cursor.saturating_add(1);
+            }
+            Some('}') => {
+                *cursor = cursor.saturating_add(1);
+                break;
+            }
+            _ => {
+                return Err(SdkError::InvalidArgument(format!(
+                    "malformed glob pattern `{raw_pattern}`: unclosed `{{`"
+                )));
+            }
         }
     }
 
-    if in_class {
-        return Err(SdkError::InvalidArgument(format!(
-            "malformed glob pattern `{pattern}`: unclosed `[`"
-        )));
-    }
-    if brace_depth != 0 {
-        return Err(SdkError::InvalidArgument(format!(
-            "malformed glob pattern `{pattern}`: unclosed `{{`"
-        )));
-    }
+    // One exit `Jump` plus one `Split` per additional alternative.
+    let brace_states = alternatives;
+    reserve_nfa_states(state_count, brace_states, raw_pattern)?;
     Ok(())
 }
 

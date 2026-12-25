@@ -25,7 +25,7 @@ use crate::{
     glob::map_fs_safe_error,
     glob_filter::{
         GlobFilterSet, ancestor_sibling_exclusions, escape_glob_literal, has_hidden_component,
-        strip_scope_prefix,
+        is_walk_compatible_glob_pattern, strip_scope_prefix,
     },
     workspace_tree_assemble::assemble_workspace_tree,
 };
@@ -407,10 +407,16 @@ impl ValidatedTreeConfig {
                 continue;
             }
             let suffix = if dir_only { "/" } else { "" };
-            if !anchored && !core.contains('/') {
-                patterns.push(format!("/{scoped_prefix}/**/{core}{suffix}"));
+            let prefixed = if !anchored && !core.contains('/') {
+                format!("/{scoped_prefix}/**/{core}{suffix}")
             } else {
-                patterns.push(format!("/{scoped_prefix}/{core}{suffix}"));
+                format!("/{scoped_prefix}/{core}{suffix}")
+            };
+            // Only forward prefixed exclusions that stay within `walk_confined`'s byte and NFA
+            // state caps; oversized valid caller patterns remain enforced post-walk via
+            // `Self::is_excluded` so direct `SafeDir` and brokered modes stay identical.
+            if is_walk_compatible_glob_pattern(&prefixed) {
+                patterns.push(prefixed);
             }
         }
         patterns
