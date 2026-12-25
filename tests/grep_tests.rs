@@ -36,6 +36,10 @@ struct MockGrepBroker {
     broker_match_cap: Option<usize>,
     skipped_entries: u64,
     total_read_bytes: AtomicU64,
+    out_of_scope_paths: Vec<&'static str>,
+    text_after_search: Option<&'static str>,
+    denied_read: Option<&'static str>,
+    read_paths: Mutex<Vec<String>>,
 }
 
 impl MockGrepBroker {
@@ -50,6 +54,10 @@ impl MockGrepBroker {
             broker_match_cap: None,
             skipped_entries: 0,
             total_read_bytes: AtomicU64::new(0),
+            out_of_scope_paths: Vec::new(),
+            text_after_search: None,
+            denied_read: None,
+            read_paths: Mutex::new(Vec::new()),
         }
     }
 
@@ -89,10 +97,17 @@ impl HostCapProxy for MockGrepBroker {
             req.policy_epoch,
             req.capability_epoch,
         )?;
+        self.read_paths
+            .lock()
+            .unwrap()
+            .push(req.relative_path.as_str().to_owned());
+        if self.denied_read == Some(req.relative_path.as_str()) {
+            return Err(SdkError::CapabilityDenied("denied file".into()));
+        }
         let Some(text) = self.files.get(req.relative_path.as_str()) else {
             return Err(SdkError::NotFound(req.relative_path.as_str().to_owned()));
         };
-        let bytes = text.as_bytes();
+        let bytes = self.text_after_search.unwrap_or(text).as_bytes();
         let start = usize::try_from(req.offset)
             .unwrap_or(bytes.len())
             .min(bytes.len());
@@ -141,7 +156,17 @@ impl HostCapProxy for MockGrepBroker {
             .build()
             .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
 
-        let mut matches = Vec::new();
+        let mut matches: Vec<HostFsGrepMatch> = self
+            .out_of_scope_paths
+            .iter()
+            .map(|path| HostFsGrepMatch {
+                relative_path: RelativeResourcePath::parse(path).unwrap(),
+                line_number: 1,
+                column: None,
+                line_text: "needle outside".to_owned(),
+                line_truncated: false,
+            })
+            .collect();
         let mut scanned = 0_u64;
         for (path, text) in &self.files {
             if !scope.is_empty() && path != scope && !path.starts_with(&format!("{scope}/")) {
@@ -579,6 +604,120 @@ async fn grep_enforces_granted_capabilities_without_empty_bypass_and_propagates_
         .await
         .expect_err("unauthorized root must fail closed");
     assert!(matches!(unauth_err, SdkError::CapabilityDenied(_)));
+}
+
+#[tokio::test]
+async fn grep_drops_matches_outside_of_its_scope_and_does_not_read_their_files() {
+    let mut broker = MockGrepBroker::new("workspace", 5);
+    broker.out_of_scope_paths = vec!["other/secret.txt", "src2/a.rs", "src/a.rs.bak"];
+    for path in ["src/a.rs", "other/secret.txt", "src2/a.rs", "src/a.rs.bak"] {
+        broker.insert(path, "needle\n");
+    }
+    let proxy = Arc::new(broker);
+
+    let output = GrepTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({ "pattern": "needle", "path": "src/a.rs", "context_lines": 1 }),
+                5,
+            ),
+            make_ctx(proxy.clone()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output.details_json["match_count"], 1);
+    assert_eq!(output.details_json["matches"][0]["path"], "src/a.rs");
+    assert!(!text_of(&output).contains("outside"));
+    assert_eq!(*proxy.read_paths.lock().unwrap(), ["src/a.rs"]);
+}
+
+#[tokio::test]
+async fn grep_shows_the_found_line_of_a_file_that_changed_after_the_search() {
+    for text_after_search in ["one\n", "one\ntwo\nother\n"] {
+        let mut broker = MockGrepBroker::new("workspace", 5);
+        broker.insert("a.txt", "one\ntwo\nneedle\n");
+        broker.text_after_search = Some(text_after_search);
+        let arguments =
+            serde_json::json!({ "pattern": "needle", "context_lines": 1, "hashline": false });
+        let output = GrepTool::new()
+            .execute(make_invocation(arguments, 5), make_ctx(Arc::new(broker)))
+            .await
+            .unwrap();
+        assert_eq!(output.details_json["match_count"], 1);
+        assert_eq!(text_of(&output), "[a.txt]\n3:needle");
+    }
+}
+
+#[tokio::test]
+async fn grep_keeps_context_and_tag_of_a_first_line_with_a_byte_order_mark() {
+    let mut broker = MockGrepBroker::new("workspace", 5);
+    broker.insert("a.txt", "\u{feff}needle\nnext\n");
+    let arguments =
+        serde_json::json!({ "pattern": "needle", "context_lines": 1, "hashline": false });
+    let output = GrepTool::new()
+        .execute(make_invocation(arguments, 5), make_ctx(Arc::new(broker)))
+        .await
+        .unwrap();
+    let tag = compute_hashline_tag("needle\nnext\n");
+    assert_eq!(text_of(&output), format!("[a.txt#{tag}]\n1:needle\n2-next"));
+}
+
+#[tokio::test]
+async fn grep_records_nothing_when_a_later_file_fails() {
+    let mut broker = MockGrepBroker::new("workspace", 5);
+    broker.insert("a.txt", "needle\n");
+    broker.insert("b.txt", "needle\n");
+    broker.denied_read = Some("b.txt");
+    let recorded = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&recorded);
+    let tool = GrepTool::new().with_provenance_recorder(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    let result = tool
+        .execute(
+            make_invocation(serde_json::json!({ "pattern": "needle" }), 5),
+            make_ctx(Arc::new(broker)),
+        )
+        .await;
+    assert!(matches!(result, Err(SdkError::CapabilityDenied(_))));
+    assert_eq!(recorded.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn grep_counts_the_escapes_of_its_json_against_the_output_limit() {
+    let mut broker = MockGrepBroker::new("workspace", 5);
+    broker.insert("a.txt", &format!("{}\n", "\"".repeat(2000)).repeat(120));
+    let arguments = serde_json::json!({
+        "pattern": "\"",
+        "path": "a.txt",
+        "max_matches_per_file": 200,
+        "limit": 500
+    });
+    let output = GrepTool::new()
+        .execute(make_invocation(arguments, 5), make_ctx(Arc::new(broker)))
+        .await
+        .unwrap();
+    assert_eq!(output.details_json["output_truncated"], true);
+    assert!(output.details_json["matches"].to_string().len() <= MAX_GREP_OUTPUT_BYTES + 2);
+}
+
+#[tokio::test]
+async fn grep_page_past_the_end_still_reports_capped_files() {
+    let mut broker = MockGrepBroker::new("workspace", 5);
+    broker.insert("a.txt", "needle\nneedle\n");
+    let output = GrepTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({ "pattern": "needle", "max_matches_per_file": 1, "offset": 1 }),
+                5,
+            ),
+            make_ctx(Arc::new(broker)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.details_json["match_count"], 0);
+    assert_eq!(output.details_json["truncated"], true);
 }
 
 #[tokio::test]

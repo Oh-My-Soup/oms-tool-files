@@ -211,7 +211,8 @@ fn split_glob_tokens(input: &str) -> Vec<&str> {
     let mut start: usize = 0;
     let mut escaped = false;
 
-    for (idx, ch) in input.char_indices() {
+    let mut chars = input.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         if escaped {
             escaped = false;
             continue;
@@ -231,6 +232,8 @@ fn split_glob_tokens(input: &str) -> Vec<&str> {
             '[' => {
                 in_class = true;
                 class_first = true;
+                // A `]` directly after the negation is still a member of the class.
+                let _ = chars.next_if(|(_, next)| matches!(next, '!' | '^'));
             }
             '{' => brace_depth = brace_depth.saturating_add(1),
             '}' => brace_depth = brace_depth.saturating_sub(1),
@@ -608,14 +611,12 @@ fn matches_exclude_pattern(pattern: &str, rel_path: &str, is_dir: bool) -> bool 
         return false;
     }
 
-    for (slash_idx, ch) in rel_path.char_indices() {
-        if ch == '/' {
-            if let Some(ancestor) = rel_path.get(..slash_idx) {
-                if glob_match(shape.core, ancestor) {
-                    return true;
-                }
-            }
-        }
+    if rel_path
+        .match_indices('/')
+        .filter_map(|(end, _)| rel_path.get(..end))
+        .any(|ancestor| glob_match(shape.core, ancestor))
+    {
+        return true;
     }
     if shape.dir_only && !is_dir {
         return false;

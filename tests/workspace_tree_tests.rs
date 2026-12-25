@@ -1744,13 +1744,7 @@ impl HostCapProxy for StrictGrantTreeBroker {
     async fn fs_glob(&self, req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
         self.check_epochs(&req.root_handle, req.lease_epoch)?;
         self.glob_calls.fetch_add(1, Ordering::Relaxed);
-        let recursive = req.pattern.contains("**") || req.pattern.contains('/');
-        if !authorize_fs_glob(
-            &self.grants,
-            &req.root_handle,
-            &req.relative_path,
-            recursive,
-        ) {
+        if !authorize_fs_glob(&self.grants, &req.root_handle, &req.relative_path) {
             return Err(SdkError::CapabilityDenied("fs_glob denied by grant".into()));
         }
         Ok(HostFsGlobResponse {

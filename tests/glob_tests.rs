@@ -517,6 +517,30 @@ async fn glob_enforces_granted_capabilities_without_empty_bypass_and_propagates_
 }
 
 #[tokio::test]
+async fn glob_is_refused_under_a_grant_for_some_extensions_only() {
+    let mut broker = MockGlobBroker::new("workspace", 5);
+    broker.add_file("b.key", 5, Some(200));
+    let mut invocation = make_invocation(serde_json::json!({}), 5);
+    invocation.granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: vec![".rs".to_owned()],
+        },
+    }];
+    let refused = GlobTool::new()
+        .execute(invocation, make_ctx(Arc::new(broker)))
+        .await;
+    assert!(
+        matches!(refused, Err(SdkError::CapabilityDenied(_))),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
 async fn glob_brokered_normalizes_slashless_and_dot_slash_patterns_for_nested_matches() {
     let mut broker = MockGlobBroker::new("workspace", 5);
     broker.add_file("lib.rs", 10, Some(100));

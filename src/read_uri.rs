@@ -3,19 +3,18 @@
 use std::{string::FromUtf8Error, sync::Arc};
 
 use oms_contracts::{
-    BlobRef, CapabilitySpec, ContentBlock, ContentDigest, RelativeResourcePath, ResourceHandleId,
-    ToolArtifact, ToolInvocation, ToolOutput,
+    BlobRef, ContentBlock, ContentDigest, RelativeResourcePath, ToolArtifact, ToolInvocation,
+    ToolOutput,
 };
 use oms_provider_support::media::AllowedImageMime;
 use oms_sdk::{
-    EpochSnapshot, HostFsEntryKind, HostFsGlobRequest, HostFsReadRequest, SdkError,
-    ToolExecutionContext,
-    fs_grant::{authorize_fs_glob, authorize_fs_read},
+    HostFsEntryKind, HostFsGlobRequest, SdkError, ToolExecutionContext, fs_grant::authorize_fs_glob,
 };
 
 use crate::{
-    MAX_HASHLINE_FILE_BYTES, MAX_READ_BYTES_CAP,
+    MAX_HASHLINE_FILE_BYTES,
     glob_filter::escape_glob_literal,
+    granted_read::GrantedReader,
     hashline::{
         compute_hashline_tag, format_hashline_ranges, format_hashline_window, format_raw_ranges,
         normalize_lf_no_bom,
@@ -238,18 +237,14 @@ fn render_raw_whole_text(raw_text: String, lf_text: &str, max_len: usize) -> Ren
 }
 
 pub(crate) async fn find_suffix_match_candidates(
-    ctx: &ToolExecutionContext,
-    root_handle: &ResourceHandleId,
+    reader: &GrantedReader<'_>,
     missing_path: &RelativeResourcePath,
-    granted_capabilities: &[CapabilitySpec],
-    epochs: EpochSnapshot,
 ) -> Result<Vec<String>, SdkError> {
     // Fail closed (`CS-34`): require an explicit recursive root glob grant; empty grants never bypass.
     if !authorize_fs_glob(
-        granted_capabilities,
-        root_handle,
+        reader.granted_capabilities,
+        reader.root_handle,
         &RelativeResourcePath::root(),
-        true,
     ) {
         return Ok(Vec::new());
     }
@@ -259,17 +254,18 @@ pub(crate) async fn find_suffix_match_candidates(
     let escaped = escape_glob_literal(suffix);
     let glob_pattern = format!("**/{escaped}");
 
-    let broker_glob = ctx
+    let broker_glob = reader
+        .ctx
         .host_caps
         .fs_glob(HostFsGlobRequest {
-            root_handle: root_handle.clone(),
+            root_handle: reader.root_handle.clone(),
             relative_path: RelativeResourcePath::root(),
             pattern: glob_pattern,
             max_results: MAX_FUZZY_SUFFIX_CANDIDATES.saturating_add(1),
             include_hidden: false,
-            lease_epoch: epochs.lease_epoch,
-            policy_epoch: epochs.policy_epoch,
-            capability_epoch: epochs.capability_epoch,
+            lease_epoch: reader.epochs.lease_epoch,
+            policy_epoch: reader.epochs.policy_epoch,
+            capability_epoch: reader.epochs.capability_epoch,
         })
         .await;
 
@@ -295,22 +291,7 @@ pub(crate) async fn find_suffix_match_candidates(
         let Ok(cand_path) = RelativeResourcePath::parse(&candidate) else {
             continue;
         };
-        if !authorize_fs_read(granted_capabilities, root_handle, &cand_path, 1) {
-            continue;
-        }
-        match ctx
-            .host_caps
-            .fs_read(HostFsReadRequest {
-                root_handle: root_handle.clone(),
-                relative_path: cand_path,
-                offset: 0,
-                max_bytes: 1,
-                lease_epoch: epochs.lease_epoch,
-                policy_epoch: epochs.policy_epoch,
-                capability_epoch: epochs.capability_epoch,
-            })
-            .await
-        {
+        match reader.read(&cand_path, 0, 1).await {
             Ok(_) => {
                 authorized.push(candidate);
                 if authorized.len() >= MAX_FUZZY_SUFFIX_CANDIDATES as usize {
@@ -456,6 +437,19 @@ pub(crate) async fn execute_internal_uri_read(
                         .into(),
                 ));
             }
+
+            let selects_lines = options.offset_line.is_some()
+                || options.limit_lines.is_some()
+                || !matches!(
+                    selector,
+                    ParsedReadSelector::WholeFile | ParsedReadSelector::Raw
+                );
+            if selects_lines {
+                return Err(SdkError::InvalidArgument(
+                    "read_file cannot select lines of non-text internal URI blocks".into(),
+                ));
+            }
+
             let mut details_json = serde_json::json!({
                 "path": resource.display_path,
                 "uri": parsed_uri.canonical_uri,
@@ -612,14 +606,15 @@ impl ReadExtent {
     }
 }
 
+/// Load `extent` of a file. No request is larger than `request_cap`, which must be at least
+/// `max_bytes`.
 pub(crate) async fn read_file_chunks(
-    ctx: &ToolExecutionContext,
-    root_handle: &ResourceHandleId,
+    reader: &GrantedReader<'_>,
     relative_path: &RelativeResourcePath,
     offset: u64,
     max_bytes: u32,
+    request_cap: u32,
     extent: ReadExtent,
-    epochs: EpochSnapshot,
 ) -> Result<(Vec<u8>, bool, u64), SdkError> {
     let max_len = max_bytes as usize;
     let whole_cap = extent.whole_cap();
@@ -628,26 +623,24 @@ pub(crate) async fn read_file_chunks(
     let total_size;
 
     loop {
+        // A small grant can split a file into thousands of requests.
+        if reader.ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "read_file cancelled during file read".into(),
+            ));
+        }
+
         let chunk_cap = match whole_cap {
             Some(cap) => {
                 let remaining = cap.saturating_sub(raw_bytes.len());
-                u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
-                    .unwrap_or(MAX_READ_BYTES_CAP)
+                u32::try_from(remaining.saturating_add(1))
+                    .unwrap_or(u32::MAX)
+                    .min(request_cap)
             }
             None => max_bytes,
         };
-        let resp = ctx
-            .host_caps
-            .fs_read(HostFsReadRequest {
-                root_handle: root_handle.clone(),
-                relative_path: relative_path.clone(),
-                offset: offset.saturating_add(raw_bytes.len() as u64),
-                max_bytes: chunk_cap,
-                lease_epoch: epochs.lease_epoch,
-                policy_epoch: epochs.policy_epoch,
-                capability_epoch: epochs.capability_epoch,
-            })
-            .await?;
+        let chunk_offset = offset.saturating_add(raw_bytes.len() as u64);
+        let resp = reader.read(relative_path, chunk_offset, chunk_cap).await?;
         let is_empty_chunk = resp.content.is_empty();
         raw_bytes.extend_from_slice(&resp.content);
 

@@ -40,6 +40,7 @@ struct EnhancedMockProxy {
     allowed_extension: Option<String>,
     denied_read_prefix: Option<String>,
     stale_on_glob: bool,
+    read_sizes: Mutex<Vec<u32>>,
 }
 
 impl EnhancedMockProxy {
@@ -54,6 +55,7 @@ impl EnhancedMockProxy {
             allowed_extension: None,
             denied_read_prefix: None,
             stale_on_glob: false,
+            read_sizes: Mutex::new(Vec::new()),
         }
     }
 
@@ -69,6 +71,7 @@ impl EnhancedMockProxy {
 #[async_trait]
 impl HostCapProxy for EnhancedMockProxy {
     async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.read_sizes.lock().unwrap().push(req.max_bytes);
         if !self.allowed_roots.contains(&req.root_handle) {
             return Err(SdkError::CapabilityDenied("unauthorized root".into()));
         }
@@ -320,6 +323,98 @@ async fn read_file_supports_inline_range_tail_multirange_and_raw_selectors() {
             "unexpected error for {bad}: {err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn read_file_conflicts_view_quotes_the_path_like_other_headers() {
+    let mut proxy = EnhancedMockProxy::new(&["workspace"], 5);
+    let text = "<<<<<<< a\n1\n=======\n2\n>>>>>>> b\n";
+    proxy.insert_text("my file.txt", text);
+    proxy.insert_text("no conflict.txt", "x\n");
+    let proxy = Arc::new(proxy);
+    for (path, content) in [("my file.txt", text), ("no conflict.txt", "x\n")] {
+        let output = ReadFileTool
+            .execute(
+                make_invocation(
+                    serde_json::json!({ "path": format!("{path}:conflicts") }),
+                    5,
+                ),
+                make_ctx(proxy.clone()),
+            )
+            .await
+            .unwrap();
+        let header = format!("[\"{path}\"#{}]", compute_hashline_tag(content));
+        assert!(
+            text_of(&output).starts_with(&header),
+            "{}",
+            text_of(&output)
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_file_never_requests_more_than_the_grant_of_the_file_allows() {
+    const LIMIT: u32 = 64;
+    let text = (1..=40).fold(String::new(), |text, line| text + &format!("line-{line}\n"));
+    let mut png = sample_png_bytes();
+    png.resize(300, 0);
+    let mut proxy = EnhancedMockProxy::new(&["workspace"], 5);
+    proxy.insert_text("small/a.txt", &text);
+    proxy.insert_bytes("small/a.png", png);
+    let proxy = Arc::new(proxy);
+    let tool = ObservableReadFileTool::new().with_image_blob_recorder(Arc::new(|_, _, _| Ok(())));
+
+    let grant = |subpath: &str, limit: u32| CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: Some(RelativeResourcePath::parse(subpath).unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(u64::from(limit)),
+            ..FsConstraints::default()
+        },
+    };
+    let read = |arguments: serde_json::Value| {
+        let mut invocation = make_invocation_for_tool(&tool, arguments, 5);
+        // The larger grant is for other files and must not raise the limit.
+        invocation.granted_capabilities = vec![grant("large", 512 * 1024), grant("small", LIMIT)];
+        tool.execute(invocation, make_ctx(proxy.clone()))
+    };
+
+    for (arguments, format) in [
+        (serde_json::json!({ "path": "small/a.txt" }), "raw"),
+        (
+            serde_json::json!({ "path": "small/a.txt:39-40" }),
+            "hashline",
+        ),
+        (
+            serde_json::json!({ "path": "small/a.txt", "hashline": true }),
+            "hashline",
+        ),
+        (serde_json::json!({ "path": "small/a.png" }), "image"),
+    ] {
+        let mut arguments = arguments;
+        arguments["max_bytes"] = LIMIT.into();
+        let output = read(arguments.clone()).await.unwrap();
+        assert_eq!(output.details_json["format"], format, "{arguments}");
+
+        let sizes = std::mem::take(&mut *proxy.read_sizes.lock().unwrap());
+        assert!(!sizes.is_empty(), "{arguments}");
+        assert!(
+            sizes.iter().all(|size| *size <= LIMIT),
+            "{arguments}: {sizes:?}"
+        );
+    }
+
+    // The parts still form the whole file.
+    let tail = read(serde_json::json!({ "path": "small/a.txt:39-40", "max_bytes": LIMIT }))
+        .await
+        .unwrap();
+    assert_eq!(tail.details_json["file_hash"], compute_hashline_tag(&text));
+    assert!(text_of(&tail).contains("39:line-39\n40:line-40"));
+
+    proxy.read_sizes.lock().unwrap().clear();
+    let too_much = read(serde_json::json!({ "path": "small/a.txt", "max_bytes": LIMIT + 1 })).await;
+    assert!(matches!(too_much, Err(SdkError::CapabilityDenied(_))));
+    assert_eq!(*proxy.read_sizes.lock().unwrap(), [] as [u32; 0]);
 }
 
 #[tokio::test]
@@ -840,6 +935,56 @@ async fn read_file_requires_image_blob_recorder_and_enforces_byte_cap() {
     assert!(
         matches!(oversized_err, SdkError::InvalidArgument(ref msg) if msg.contains("exceeds maximum image read size"))
     );
+}
+
+struct BlocksUriHandler;
+
+#[async_trait]
+impl InternalUriResolver for BlocksUriHandler {
+    async fn resolve(
+        &self,
+        uri: &ParsedInternalUri,
+        _invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext,
+    ) -> Result<ResolvedInternalResource, SdkError> {
+        let block = ContentBlock::Text {
+            text: "block".to_owned(),
+        };
+        Ok(ResolvedInternalResource::blocks(
+            uri.canonical_uri.clone(),
+            "text/plain",
+            vec![block],
+        ))
+    }
+}
+
+#[tokio::test]
+async fn read_file_rejects_line_selection_of_internal_uri_blocks() {
+    let proxy = Arc::new(EnhancedMockProxy::new(&["workspace"], 5));
+    let registry =
+        InternalUriRegistry::new().register(InternalUriScheme::Help, Arc::new(BlocksUriHandler));
+    let tool = ObservableReadFileTool::new().with_uri_resolver(Arc::new(registry));
+    let read = |arguments| {
+        tool.execute(
+            make_invocation_for_tool(&tool, arguments, 5),
+            make_ctx(proxy.clone()),
+        )
+    };
+
+    let whole = read(serde_json::json!({ "path": "help://topic" })).await;
+    assert_eq!(text_of(&whole.unwrap()), "block");
+    for arguments in [
+        serde_json::json!({ "path": "help://topic:1-5" }),
+        serde_json::json!({ "path": "help://topic:conflicts" }),
+        serde_json::json!({ "path": "help://topic", "offset_line": 2 }),
+        serde_json::json!({ "path": "help://topic", "limit_lines": 2 }),
+    ] {
+        let result = read(arguments.clone()).await;
+        assert!(
+            matches!(result, Err(SdkError::InvalidArgument(_))),
+            "{arguments}: {result:?}"
+        );
+    }
 }
 
 struct EchoUriHandler {

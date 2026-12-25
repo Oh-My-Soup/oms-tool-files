@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 
 use oms_sdk::SdkError;
 
+use crate::hashline::format_hashline_header;
+
 /// Inclusive 1-based line range (`end_line: None` means open-ended to EOF).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRange {
@@ -561,16 +563,17 @@ pub(crate) fn format_conflicts_view(
     blocks: &[ConflictBlock],
     max_bytes: usize,
 ) -> (String, Vec<u32>, bool) {
+    let header = format_hashline_header(path, tag);
     if blocks.is_empty() {
         return (
-            format!("[{path}#{tag}]\nNo git merge conflicts found in `{path}`."),
+            format!("{header}\nNo git merge conflicts found in `{path}`."),
             Vec::new(),
             false,
         );
     }
 
     let lines: Vec<&str> = lf_text.lines().collect();
-    let mut out = format!("[{path}#{tag}] ({} conflict(s))", blocks.len());
+    let mut out = format!("{header} ({} conflict(s))", blocks.len());
     let mut displayed = Vec::new();
     let mut left = max_bytes;
     let mut truncated = false;

@@ -1,13 +1,12 @@
 //! Broker response processing, pattern validation, and bounded file helpers for [`crate::GrepTool`].
 
-use oms_contracts::{RelativeResourcePath, ResourceHandleId};
-use oms_sdk::{
-    EpochSnapshot, HostFsGrepResponse, HostFsReadRequest, SdkError, ToolExecutionContext,
-};
+use oms_contracts::RelativeResourcePath;
+use oms_sdk::{HostFsGrepResponse, SdkError};
 
 use crate::{
     MAX_READ_BYTES_CAP,
     glob_filter::{GlobFilterSet, has_hidden_component, strip_scope_prefix},
+    granted_read::GrantedReader,
     grep::{MAX_GREP_FILE_BYTES, MAX_GREP_LINE_BYTES},
     hashline::{format_hashline_line, normalize_lf_no_bom},
     read_selector::{LineRange, is_line_in_ranges, parse_line_ranges, split_path_and_selector},
@@ -97,10 +96,8 @@ pub(crate) fn validate_grep_pattern(pattern: &str) -> Result<(), SdkError> {
 }
 
 async fn probe_broker_gitignore_hint(
-    ctx: &ToolExecutionContext,
-    root_handle: &ResourceHandleId,
+    reader: &GrantedReader<'_>,
     scope_dir: &RelativeResourcePath,
-    epochs: EpochSnapshot,
 ) -> Result<Option<String>, SdkError> {
     let gitignore_rel = if scope_dir.is_root() {
         ".gitignore".to_owned()
@@ -110,19 +107,7 @@ async fn probe_broker_gitignore_hint(
     let Ok(gitignore_path) = RelativeResourcePath::parse(&gitignore_rel) else {
         return Ok(None);
     };
-    match ctx
-        .host_caps
-        .fs_read(HostFsReadRequest {
-            root_handle: root_handle.clone(),
-            relative_path: gitignore_path,
-            offset: 0,
-            max_bytes: 4096,
-            lease_epoch: epochs.lease_epoch,
-            policy_epoch: epochs.policy_epoch,
-            capability_epoch: epochs.capability_epoch,
-        })
-        .await
-    {
+    match reader.read(&gitignore_path, 0, 4096).await {
         Ok(resp) if !resp.content.is_empty() => Ok(Some(
             "Note: `.gitignore` rules are active in brokered search mode (ignored files were skipped); target a specific ignored file directly via `path` if you need to search it."
                 .to_owned(),
@@ -133,11 +118,9 @@ async fn probe_broker_gitignore_hint(
 }
 
 pub(crate) async fn fetch_full_utf8_via_broker(
-    ctx: &ToolExecutionContext,
-    root_handle: &ResourceHandleId,
+    reader: &GrantedReader<'_>,
     relative_path: &RelativeResourcePath,
     max_file_bytes: usize,
-    epochs: EpochSnapshot,
 ) -> Result<(Option<String>, usize), SdkError> {
     if max_file_bytes == 0 {
         return Ok((None, 0));
@@ -147,7 +130,7 @@ pub(crate) async fn fetch_full_utf8_via_broker(
     let mut reached_eof = false;
 
     for _ in 0..MAX_BROKER_READ_CHUNKS {
-        if ctx.cancel.is_cancelled() {
+        if reader.ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled(
                 "grep cancelled during file read".into(),
             ));
@@ -155,17 +138,8 @@ pub(crate) async fn fetch_full_utf8_via_broker(
         let remaining = byte_limit.saturating_sub(raw_bytes.len());
         let chunk_cap = u32::try_from(remaining.saturating_add(1).min(MAX_READ_BYTES_CAP as usize))
             .unwrap_or(MAX_READ_BYTES_CAP);
-        let resp = match ctx
-            .host_caps
-            .fs_read(HostFsReadRequest {
-                root_handle: root_handle.clone(),
-                relative_path: relative_path.clone(),
-                offset: raw_bytes.len() as u64,
-                max_bytes: chunk_cap,
-                lease_epoch: epochs.lease_epoch,
-                policy_epoch: epochs.policy_epoch,
-                capability_epoch: epochs.capability_epoch,
-            })
+        let resp = match reader
+            .read(relative_path, raw_bytes.len() as u64, chunk_cap)
             .await
         {
             Ok(resp) => resp,
@@ -237,18 +211,23 @@ pub(crate) fn format_grep_row(
 
 pub(crate) async fn process_broker_grep_response(
     resp: HostFsGrepResponse,
-    ctx: &ToolExecutionContext,
-    root_handle: &ResourceHandleId,
+    reader: &GrantedReader<'_>,
     relative_path: &RelativeResourcePath,
     filter_set: &GlobFilterSet,
     line_ranges: Option<&[LineRange]>,
-    epochs: EpochSnapshot,
 ) -> Result<SearchCollection, SdkError> {
     let mut matches = Vec::new();
     for hit in resp.matches {
         let rel_str = hit.relative_path.as_str();
-        let rel_for_glob = strip_scope_prefix(relative_path, rel_str).unwrap_or(rel_str);
         let is_explicit_file = !relative_path.is_root() && rel_str == relative_path.as_str();
+        let rel_for_glob = if is_explicit_file {
+            rel_str
+        } else if let Some(rel_under_scope) = strip_scope_prefix(relative_path, rel_str) {
+            rel_under_scope
+        } else {
+            // The call only has authority for its own scope, whatever the broker returns.
+            continue;
+        };
         if !is_explicit_file && has_hidden_component(rel_for_glob) {
             continue;
         }
@@ -273,7 +252,7 @@ pub(crate) async fn process_broker_grep_response(
     }
 
     let gitignore_hint = if matches.is_empty() {
-        probe_broker_gitignore_hint(ctx, root_handle, relative_path, epochs).await?
+        probe_broker_gitignore_hint(reader, relative_path).await?
     } else {
         None
     };

@@ -530,12 +530,7 @@ fn enforce_tree_grants(
         let authorized = if validated.max_depth <= 1 {
             authorize_fs_list(&invocation.granted_capabilities, root_handle, relative_path)
         } else {
-            authorize_fs_glob(
-                &invocation.granted_capabilities,
-                root_handle,
-                relative_path,
-                true,
-            )
+            authorize_fs_glob(&invocation.granted_capabilities, root_handle, relative_path)
         };
         if !authorized {
             return Err(SdkError::CapabilityDenied(format!(

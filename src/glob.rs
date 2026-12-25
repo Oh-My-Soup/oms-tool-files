@@ -283,7 +283,6 @@ impl Tool for GlobTool {
             &invocation.granted_capabilities,
             &root_handle,
             &relative_path,
-            true,
         ) {
             return Err(SdkError::CapabilityDenied(format!(
                 "glob under `{}` on root `{root_handle}` denied by granted capabilities",
@@ -522,6 +521,7 @@ async fn run_broker_glob_postprocess(
                 "glob cancelled during mtime stat enrichment".into(),
             ));
         }
+
         match ctx
             .host_caps
             .fs_stat(HostFsStatRequest {
