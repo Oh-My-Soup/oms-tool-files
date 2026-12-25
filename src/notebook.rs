@@ -1,8 +1,9 @@
-//! Jupyter notebook (`.ipynb`) clean editable cell projection for `read_file`.
+//! Jupyter notebook (`.ipynb`) read-only cell view projection for `read_file`.
 //!
-//! Projects nbformat JSON cells onto a clean text representation with
+//! Projects nbformat JSON cells onto a readable text representation with
 //! `# %% [code|markdown|raw] cell:N` headers, escaping literal `# %%` lines inside cell
-//! sources so cell boundaries remain unambiguous.
+//! sources so cell boundaries remain unambiguous. Pass `:raw` to `read_file` when editing the
+//! underlying JSON file directly.
 
 use std::fmt;
 
@@ -39,7 +40,7 @@ impl NotebookCellType {
     }
 }
 
-/// Failure decoding a `.ipynb` notebook payload into editable cell text.
+/// Failure decoding a `.ipynb` notebook payload into a read-only cell view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotebookError {
     /// Payload was not valid JSON.
@@ -79,10 +80,10 @@ impl fmt::Display for NotebookError {
 
 impl std::error::Error for NotebookError {}
 
-/// Clean editable text projection of a `.ipynb` notebook along with cell metadata.
+/// Read-only cell text projection of a `.ipynb` notebook along with cell metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotebookProjection {
-    /// Editable `# %% [type] cell:N` text view (LF-normalized).
+    /// Read-only `# %% [type] cell:N` cell view (LF-normalized).
     pub text: String,
     /// Total number of cells in the notebook.
     pub cell_count: usize,
@@ -99,8 +100,8 @@ pub fn is_notebook_path(path: &str) -> bool {
         .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("ipynb"))
 }
 
-/// Project nbformat `.ipynb` JSON into a clean editable cell view (`# %% [type] cell:N`).
-pub fn notebook_to_editable_text(
+/// Project nbformat `.ipynb` JSON into a read-only cell view (`# %% [type] cell:N`).
+pub fn notebook_to_cell_view(
     raw_json: &str,
     display: &str,
 ) -> Result<NotebookProjection, NotebookError> {

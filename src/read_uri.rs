@@ -1,22 +1,19 @@
 //! Internal URI read execution and multimodal image output formatting helpers for `read_file`.
 
-use std::{collections::BTreeMap, string::FromUtf8Error, sync::Arc};
+use std::{string::FromUtf8Error, sync::Arc};
 
 use oms_contracts::{
     BlobRef, CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, LeaseEpoch, PolicyEpoch,
     RelativeResourcePath, ResourceHandleId, ToolArtifact, ToolInvocation, ToolOutput,
 };
-use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, EntryKind, SafeDir, WalkConfig, walk_confined};
 use oms_provider_support::media::AllowedImageMime;
 use oms_sdk::{
-    HostFsEntryKind, HostFsGlobRequest, HostFsListRequest, HostFsReadRequest, SdkError,
-    ToolExecutionContext,
+    HostFsEntryKind, HostFsGlobRequest, HostFsReadRequest, SdkError, ToolExecutionContext,
     fs_grant::{authorize_fs_glob, authorize_fs_read},
 };
 
 use crate::{
     MAX_HASHLINE_FILE_BYTES, MAX_READ_BYTES_CAP,
-    glob::is_fs_glob_unsupported,
     glob_filter::escape_glob_literal,
     hashline::{
         compute_hashline_tag, format_hashline_ranges, format_hashline_window, format_raw_ranges,
@@ -29,11 +26,8 @@ use crate::{
     uri_resolver::{InternalUriResolver, ParsedInternalUri, ResolvedInternalContent},
 };
 
-/// Maximum candidate suffix matches surfaced when a missing path matches multiple workspace files.
+/// Maximum candidate suffix matches surfaced when a missing path matches workspace files.
 const MAX_FUZZY_SUFFIX_CANDIDATES: u32 = 5;
-
-/// Maximum entries scanned when using a local confined `SafeDir` fallback for suffix lookup.
-const LOCAL_SUFFIX_WALK_ENTRIES: usize = 5_000;
 
 /// Maximum suffix candidates probed against `HostCapProxy::fs_read` before stopping (`CS-37`).
 const MAX_SUFFIX_CANDIDATE_PROBES: usize = 32;
@@ -78,17 +72,15 @@ pub(crate) async fn find_suffix_match_candidates(
     root_handle: &ResourceHandleId,
     missing_path: &RelativeResourcePath,
     granted_capabilities: &[CapabilitySpec],
-    confined_roots: Option<&BTreeMap<ResourceHandleId, Arc<SafeDir>>>,
     epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
 ) -> Result<Vec<String>, SdkError> {
-    if !granted_capabilities.is_empty()
-        && !authorize_fs_glob(
-            granted_capabilities,
-            root_handle,
-            &RelativeResourcePath::root(),
-            true,
-        )
-    {
+    // Fail closed (`CS-34`): require an explicit recursive root glob grant; empty grants never bypass.
+    if !authorize_fs_glob(
+        granted_capabilities,
+        root_handle,
+        &RelativeResourcePath::root(),
+        true,
+    ) {
         return Ok(Vec::new());
     }
 
@@ -120,46 +112,6 @@ pub(crate) async fn find_suffix_match_candidates(
             .filter(|path| path == suffix || path.ends_with(&suffix_slash))
             .collect(),
         Err(SdkError::StaleEpoch(msg)) => return Err(SdkError::StaleEpoch(msg)),
-        Err(err) if is_fs_glob_unsupported(&err) => {
-            let Some(safe_dir) = confined_roots.and_then(|map| map.get(root_handle)) else {
-                return Ok(Vec::new());
-            };
-            // Prove root-level `fs_list` authorization and live fencing epochs before walking.
-            match ctx
-                .host_caps
-                .fs_list(HostFsListRequest {
-                    root_handle: root_handle.clone(),
-                    relative_path: RelativeResourcePath::root(),
-                    max_entries: 1,
-                    lease_epoch: epochs.0,
-                    policy_epoch: epochs.1,
-                    capability_epoch: epochs.2,
-                })
-                .await
-            {
-                Ok(_) => {}
-                Err(SdkError::StaleEpoch(msg)) => return Err(SdkError::StaleEpoch(msg)),
-                Err(_) => return Ok(Vec::new()),
-            }
-            let config = WalkConfig {
-                max_depth: DEFAULT_WALK_MAX_DEPTH,
-                max_entries: LOCAL_SUFFIX_WALK_ENTRIES,
-                follow_symlinks: false,
-                include_hidden: false,
-                exclude_patterns: Vec::new(),
-                respect_gitignore_names: true,
-            };
-            let Ok(report) = walk_confined(safe_dir, &config) else {
-                return Ok(Vec::new());
-            };
-            report
-                .entries
-                .into_iter()
-                .filter(|entry| entry.file_type == EntryKind::File)
-                .map(|entry| entry.rel_path)
-                .filter(|path| path == suffix || path.ends_with(&suffix_slash))
-                .collect()
-        }
         Err(_) => return Ok(Vec::new()),
     };
 
@@ -173,9 +125,7 @@ pub(crate) async fn find_suffix_match_candidates(
         let Ok(cand_path) = RelativeResourcePath::parse(&candidate) else {
             continue;
         };
-        if !granted_capabilities.is_empty()
-            && !authorize_fs_read(granted_capabilities, root_handle, &cand_path, 1)
-        {
+        if !authorize_fs_read(granted_capabilities, root_handle, &cand_path, 1) {
             continue;
         }
         match ctx
@@ -210,17 +160,20 @@ pub(crate) async fn build_image_tool_output(
     mime: AllowedImageMime,
     raw_bytes: &[u8],
     total_size: u64,
-    suffix_resolution: Option<&(String, String)>,
     recorder: Option<&ImageBlobRecorder>,
     ctx: &ToolExecutionContext,
 ) -> Result<ToolOutput, SdkError> {
     let media_type = mime.as_mime_str();
+    let Some(callback) = recorder else {
+        return Err(SdkError::CapabilityDenied(format!(
+            "cannot display image `{}` ({media_type}): this session cannot show images because no image blob recorder is attached",
+            relative_path.as_str()
+        )));
+    };
+
     let digest = ContentDigest::sha256_of(raw_bytes);
     let blob_ref = BlobRef::from_sha256_digest(&digest);
-
-    if let Some(callback) = recorder {
-        callback(&blob_ref, media_type, raw_bytes)?;
-    }
+    callback(&blob_ref, media_type, raw_bytes)?;
 
     let bytes_read = raw_bytes.len() as u64;
     ctx.progress
@@ -268,16 +221,6 @@ pub(crate) async fn build_image_tool_output(
             map.insert(
                 "height".to_owned(),
                 serde_json::Value::Number(dims.height.into()),
-            );
-        }
-        if let Some((from, to)) = suffix_resolution {
-            map.insert(
-                "resolved_path".to_owned(),
-                serde_json::Value::String(to.clone()),
-            );
-            map.insert(
-                "suffix_resolution".to_owned(),
-                serde_json::json!({ "from": from, "to": to }),
             );
         }
     }
