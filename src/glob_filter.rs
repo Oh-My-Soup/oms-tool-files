@@ -160,7 +160,8 @@ fn split_glob_tokens(input: &str) -> Vec<&str> {
     let mut start: usize = 0;
     let mut escaped = false;
 
-    for (idx, ch) in input.char_indices() {
+    let mut chars = input.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         if escaped {
             escaped = false;
             continue;
@@ -180,6 +181,8 @@ fn split_glob_tokens(input: &str) -> Vec<&str> {
             '[' => {
                 in_class = true;
                 class_first = true;
+                // A `]` directly after the negation is still a member of the class.
+                let _ = chars.next_if(|(_, next)| matches!(next, '!' | '^'));
             }
             '{' => brace_depth = brace_depth.saturating_add(1),
             '}' => brace_depth = brace_depth.saturating_sub(1),
@@ -331,8 +334,9 @@ fn matches_exclude_pattern(pattern: &str, rel_path: &str) -> bool {
         return true;
     }
     rel_path
-        .strip_prefix(normalized)
-        .is_some_and(|prefix_rest| prefix_rest.starts_with('/'))
+        .match_indices('/')
+        .filter_map(|(end, _)| rel_path.get(..end))
+        .any(|ancestor| glob_match(normalized, ancestor))
 }
 
 /// Returns `true` when any slash-separated segment of `rel_path` is a dotfile or hidden directory

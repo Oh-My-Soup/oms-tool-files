@@ -517,6 +517,32 @@ async fn glob_enforces_granted_capabilities_without_empty_bypass_and_propagates_
 }
 
 #[tokio::test]
+async fn glob_only_asks_for_metadata_that_the_grant_allows() {
+    let mut broker = MockGlobBroker::new("workspace", 5);
+    broker.add_file("a.rs", 5, Some(100));
+    broker.add_file("b.key", 5, Some(200));
+    let mut invocation = make_invocation(serde_json::json!({}), 5);
+    invocation.granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: vec![".rs".to_owned()],
+        },
+    }];
+    let output = GlobTool::new()
+        .execute(invocation, make_ctx(Arc::new(broker)))
+        .await
+        .unwrap();
+    let entries = &output.details_json["entries"];
+    assert_eq!(entries[0]["modified_unix_ms"], 100);
+    assert_eq!(entries[1]["path"], "b.key");
+    assert!(entries[1].get("modified_unix_ms").is_none());
+}
+
+#[tokio::test]
 async fn glob_brokered_normalizes_slashless_and_dot_slash_patterns_for_nested_matches() {
     let mut broker = MockGlobBroker::new("workspace", 5);
     broker.add_file("lib.rs", 10, Some(100));

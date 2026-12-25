@@ -202,6 +202,9 @@ pub(super) fn format_hashline_header(path: &str, tag: &str) -> String {
     }
 }
 
+/// Stands for lines that were not asked for.
+const GAP_MARKER: &str = "\n…";
+
 /// Numbered lines of a file under its `[PATH#TAG]` header.
 pub(super) struct HashlineWindow {
     pub(super) text: String,
@@ -277,7 +280,12 @@ pub(super) fn format_hashline_ranges(
             Some(prev) => start_idx > prev.saturating_add(1),
         };
         if need_gap {
-            out.push_str("\n…");
+            out.push_str(GAP_MARKER);
+        }
+
+        // There can be one gap per range, so only the first is a note that comes on top.
+        if need_gap && last_emitted.is_some() {
+            left = left.saturating_sub(GAP_MARKER.len());
         }
 
         for idx in start_idx..end_idx {
@@ -305,7 +313,7 @@ pub(super) fn format_hashline_ranges(
     }
 
     if !is_cut && last_emitted.is_some_and(|last| last.saturating_add(1) < total) {
-        out.push_str("\n…");
+        out.push_str(GAP_MARKER);
     }
 
     HashlineWindow {
@@ -347,7 +355,7 @@ pub(super) fn format_raw_ranges(
                 break;
             };
             let row_start = out.len();
-            if !out.is_empty() {
+            if !shown.is_empty() {
                 out.push('\n');
             }
             out.push_str(line);

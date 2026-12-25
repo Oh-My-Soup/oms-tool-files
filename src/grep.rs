@@ -28,6 +28,7 @@ use serde::Deserialize;
 use crate::{
     DEFAULT_ROOT_HANDLE, format_skipped_entries_note,
     glob_filter::GlobFilterSet,
+    granted_read::GrantedReader,
     grep_scan::{
         RawMatch, fetch_full_utf8_via_broker, format_grep_row, parse_grep_path_target,
         process_broker_grep_response, truncate_grep_line, validate_grep_pattern,
@@ -72,9 +73,6 @@ pub const MAX_GREP_TOTAL_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Internal broker match fetch ceiling before per-file capping and pagination (`CS-37`).
 const BROKER_GREP_FETCH_CAP: u32 = 2000;
-
-/// Fixed JSON serialization overhead estimate per match object in `details_json["matches"]`.
-const MATCH_JSON_OVERHEAD_BYTES: usize = 80;
 
 /// Complete LF-normalized file snapshot and matching content tag loaded for a grepped file (`CS-83`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +178,17 @@ impl GrepTool {
         self.provenance_recorder = Some(recorder);
         self
     }
+}
+
+/// Whether `text` still has the text of each match on the line of the match.
+fn still_has_matches(text: &str, hits: &[RawMatch]) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    hits.iter().all(|hit| {
+        // The broker keeps a byte order mark, and cuts a part out of a long line.
+        let found = hit.line_text.trim_start_matches('\u{FEFF}');
+        let line = lines.get(hit.line_number.saturating_sub(1) as usize);
+        line.is_some_and(|line| *line == found || (hit.line_truncated && line.contains(found)))
+    })
 }
 
 #[async_trait]
@@ -407,14 +416,18 @@ impl Tool for GrepTool {
             })
             .await?;
 
+        let reader = GrantedReader {
+            ctx: &ctx,
+            root_handle: &root_handle,
+            granted_capabilities: &invocation.granted_capabilities,
+            epochs,
+        };
         let collection = process_broker_grep_response(
             resp,
-            &ctx,
-            &root_handle,
+            &reader,
             &relative_path,
             &filter_set,
             line_ranges.as_deref(),
-            epochs,
         )
         .await?;
 
@@ -504,7 +517,7 @@ impl Tool for GrepTool {
                 "skipped_entries": collection.skipped_entries,
                 "offset": offset,
                 "limit": limit,
-                "truncated": collection.backend_truncated,
+                "truncated": collection.backend_truncated || !capped_files.is_empty(),
                 "line_truncated": false,
                 "has_more": collection.backend_truncated,
                 "hashline": use_hashline,
@@ -538,6 +551,7 @@ impl Tool for GrepTool {
 
         let mut output_sections = Vec::with_capacity(file_order.len());
         let mut matches_json = Vec::new();
+        let mut provenance = Vec::new();
 
         for rel_path in &file_order {
             if output_byte_capped {
@@ -558,17 +572,13 @@ impl Tool for GrepTool {
                 let (loaded, bytes_read) = if per_file_cap_bytes == 0 {
                     (None, 0)
                 } else {
-                    fetch_full_utf8_via_broker(
-                        &ctx,
-                        &root_handle,
-                        rel_path,
-                        per_file_cap_bytes,
-                        epochs,
-                    )
-                    .await?
+                    fetch_full_utf8_via_broker(&reader, rel_path, per_file_cap_bytes).await?
                 };
                 loaded_file_text_bytes = loaded_file_text_bytes.saturating_add(bytes_read);
-                loaded
+
+                // The file can change after the search. Then show the lines that the broker found,
+                // without a tag for the new text.
+                loaded.filter(|text| still_has_matches(text, file_hits))
             } else {
                 None
             };
@@ -640,23 +650,6 @@ impl Tool for GrepTool {
                         .saturating_add(5)
                     })
                     .sum();
-                let added_json_bytes = rel_str
-                    .len()
-                    .saturating_add(hit.line_text.len())
-                    .saturating_add(MATCH_JSON_OVERHEAD_BYTES);
-
-                if pending_text_bytes.saturating_add(added_text_bytes) > MAX_GREP_OUTPUT_BYTES
-                    || rendered_json_bytes.saturating_add(added_json_bytes) > MAX_GREP_OUTPUT_BYTES
-                {
-                    output_byte_capped = true;
-                    break;
-                }
-
-                pending_text_bytes = pending_text_bytes.saturating_add(added_text_bytes);
-                rendered_json_bytes = rendered_json_bytes.saturating_add(added_json_bytes);
-                file_accepted_hits = file_accepted_hits.saturating_add(1);
-                rendered_match_count = rendered_match_count.saturating_add(1);
-
                 let hit_truncated = candidate_rows
                     .iter()
                     .find(|(line_no, _)| *line_no == hit.line_number)
@@ -671,6 +664,20 @@ impl Tool for GrepTool {
                 if let (Some(col), Some(map)) = (hit.column, match_obj.as_object_mut()) {
                     map.insert("column".to_owned(), serde_json::Value::Number(col.into()));
                 }
+                // Escapes can make the JSON much larger than the line. One byte is for the comma.
+                let added_json_bytes = match_obj.to_string().len().saturating_add(1);
+
+                if pending_text_bytes.saturating_add(added_text_bytes) > MAX_GREP_OUTPUT_BYTES
+                    || rendered_json_bytes.saturating_add(added_json_bytes) > MAX_GREP_OUTPUT_BYTES
+                {
+                    output_byte_capped = true;
+                    break;
+                }
+
+                pending_text_bytes = pending_text_bytes.saturating_add(added_text_bytes);
+                rendered_json_bytes = rendered_json_bytes.saturating_add(added_json_bytes);
+                file_accepted_hits = file_accepted_hits.saturating_add(1);
+                rendered_match_count = rendered_match_count.saturating_add(1);
                 matches_json.push(match_obj);
 
                 for (line_no, row) in candidate_rows {
@@ -726,8 +733,7 @@ impl Tool for GrepTool {
                 .saturating_add(section_text.len());
             output_sections.push(section_text);
 
-            // Emit read-provenance callback strictly for the completely rendered lines of this file.
-            if let Some(recorder) = &self.provenance_recorder {
+            if self.provenance_recorder.is_some() {
                 let snapshot =
                     full_text
                         .zip(file_hash)
@@ -735,7 +741,7 @@ impl Tool for GrepTool {
                             file_text,
                             file_hash,
                         });
-                recorder(&GrepProvenanceRecord {
+                provenance.push(GrepProvenanceRecord {
                     root_handle: root_handle.clone(),
                     relative_path: rel_path.clone(),
                     snapshot,
@@ -760,6 +766,13 @@ impl Tool for GrepTool {
                 None,
             )
             .await?;
+
+        // Nothing can fail from here on, so the caller does get the lines that are recorded.
+        if let Some(recorder) = &self.provenance_recorder {
+            for record in &provenance {
+                recorder(record);
+            }
+        }
 
         let mut text = output_sections.join("\n\n");
         if has_more {

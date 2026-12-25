@@ -17,6 +17,7 @@
 
 mod glob;
 mod glob_filter;
+mod granted_read;
 mod grep;
 mod grep_scan;
 mod hashline;

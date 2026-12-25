@@ -21,11 +21,12 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_sdk::{EpochSnapshot, SdkError, Tool, ToolExecutionContext, fs_grant::authorize_fs_read};
+use oms_sdk::{EpochSnapshot, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use crate::{
     DEFAULT_ROOT_HANDLE,
+    granted_read::GrantedReader,
     hashline::{compute_hashline_tag, normalize_lf_no_bom},
     image_read::{
         DEFAULT_MAX_IMAGE_READ_BYTES, ImageBlobRecorder, clamp_max_image_bytes,
@@ -470,20 +471,23 @@ async fn execute_read_file(
     };
 
     // Fail closed (`CS-34`): require an explicit matching read grant; empty grants never bypass.
-    if !authorize_fs_read(
-        &invocation.granted_capabilities,
-        &root_handle,
-        &relative_path,
-        u64::from(max_bytes),
-    ) {
+    let reader = GrantedReader {
+        ctx: &ctx,
+        root_handle: &root_handle,
+        granted_capabilities: &invocation.granted_capabilities,
+        epochs: EpochSnapshot::from_invocation(&invocation),
+    };
+    let Some(request_cap) = reader
+        .allowed_request_size(&relative_path, MAX_READ_BYTES_CAP)
+        .filter(|cap| *cap >= max_bytes)
+    else {
         return Err(SdkError::CapabilityDenied(format!(
             "read_file on `{}` under root `{root_handle}` denied by granted capabilities",
             relative_path.as_str()
         )));
-    }
+    };
 
     let wants_hashline = compute_wants_hashline(&selector, &input, cfg.default_hashline);
-    let epochs = EpochSnapshot::from_invocation(&invocation);
 
     ctx.progress
         .emit(
@@ -548,27 +552,19 @@ async fn execute_read_file(
     // Attempt brokered read; on `NotFound`, surface authorized suffix-match suggestions in the
     // error (never opening an unapproved path directly).
     let read_result = read_file_chunks(
-        &ctx,
-        &root_handle,
+        &reader,
         &relative_path,
         offset,
         max_bytes,
+        request_cap,
         read_extent,
-        epochs,
     )
     .await;
 
     let (raw_bytes, mut truncated, total_size) = match read_result {
         Ok(loaded) => loaded,
         Err(SdkError::NotFound(orig_msg)) if cfg.fuzzy_suffix_fallback => {
-            let candidates = find_suffix_match_candidates(
-                &ctx,
-                &root_handle,
-                &relative_path,
-                &invocation.granted_capabilities,
-                epochs,
-            )
-            .await?;
+            let candidates = find_suffix_match_candidates(&reader, &relative_path).await?;
             match candidates.as_slice() {
                 [unique] => {
                     return Err(SdkError::NotFound(format!(
@@ -637,6 +633,7 @@ async fn execute_read_file(
     let mut notebook_meta: Option<(usize, Option<String>)> = None;
     let mut notebook_parse_error: Option<String> = None;
     let mut conflict_blocks_json: Option<Vec<serde_json::Value>> = None;
+    let mut observed: Option<(String, Option<Vec<u32>>)> = None;
 
     let text = if full_utf8 {
         let (effective_raw, projected_notebook) = if is_notebook_candidate {
@@ -695,13 +692,7 @@ async fn execute_read_file(
                 bytes_read = override_bytes;
             }
             conflict_blocks_json = rendered.conflict_blocks_json;
-            if let Some(obs) = cfg.observer {
-                obs(
-                    relative_path.as_str(),
-                    &lf_text,
-                    rendered.displayed_lines.as_deref(),
-                );
-            }
+            observed = Some((lf_text, rendered.displayed_lines));
             rendered.text
         }
     } else {
@@ -715,6 +706,11 @@ async fn execute_read_file(
             Some(total_size),
         )
         .await?;
+
+    // Nothing can fail from here on, so the caller does get the lines that the observer records.
+    if let (Some(observer), Some((lf_text, displayed_lines))) = (cfg.observer, observed) {
+        observer(relative_path.as_str(), &lf_text, displayed_lines.as_deref());
+    }
 
     let mut details_json = serde_json::json!({
         "path": relative_path.as_str(),

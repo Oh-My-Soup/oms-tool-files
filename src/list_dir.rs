@@ -213,7 +213,7 @@ impl Tool for ListDirTool {
             )
             .await?;
 
-        let text = resp
+        let mut lines: Vec<String> = resp
             .entries
             .iter()
             .map(|entry| {
@@ -223,8 +223,13 @@ impl Tool for ListDirTool {
                     format!("{} ({} bytes)", entry.name, entry.byte_size)
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        if resp.truncated {
+            lines.push(format!(
+                "[Partial listing: showing {entry_count} entries, but the directory has more; pass a larger `max_entries` (at most {MAX_LIST_ENTRIES_CAP})]"
+            ));
+        }
+        let text = lines.join("\n");
 
         let entries_json: Vec<serde_json::Value> = resp
             .entries
