@@ -374,6 +374,7 @@ async fn walk_and_scan_confined_dir(
             include_hidden,
             respect_gitignore,
             max_entries: walk_max_entries,
+            max_depth_below_scope: None,
             epochs,
         },
     )

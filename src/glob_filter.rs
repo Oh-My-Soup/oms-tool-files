@@ -392,7 +392,7 @@ pub(crate) fn escape_glob_literal(raw: &str) -> String {
 
 /// Build anchored sibling exclusion rules along every ancestor prefix of a non-empty `scope_dir`,
 /// preventing unnecessary traversal of unrelated sibling trees.
-fn ancestor_sibling_exclusions(
+pub(crate) fn ancestor_sibling_exclusions(
     safe_dir: &SafeDir,
     scope_dir: &RelativeResourcePath,
 ) -> Vec<String> {
@@ -442,6 +442,7 @@ pub(crate) struct AuthorizedWalkParams<'params> {
     pub(crate) include_hidden: bool,
     pub(crate) respect_gitignore: bool,
     pub(crate) max_entries: usize,
+    pub(crate) max_depth_below_scope: Option<usize>,
     pub(crate) epochs: (LeaseEpoch, PolicyEpoch, CapabilityEpoch),
 }
 
@@ -465,7 +466,13 @@ pub(crate) async fn walk_confined_authorized(
     } else {
         params.scope_dir.segments().count()
     };
-    let mut current_max_depth = scope_depth.saturating_add(1).min(DEFAULT_WALK_MAX_DEPTH);
+    let target_max_depth = match params.max_depth_below_scope {
+        Some(rel_depth) => scope_depth
+            .saturating_add(rel_depth)
+            .min(DEFAULT_WALK_MAX_DEPTH),
+        None => DEFAULT_WALK_MAX_DEPTH,
+    };
+    let mut current_max_depth = scope_depth.saturating_add(1).min(target_max_depth);
 
     let mut authorized_dirs: BTreeSet<String> = BTreeSet::new();
     authorized_dirs.insert(params.scope_dir.as_str().to_owned());
@@ -519,14 +526,14 @@ pub(crate) async fn walk_confined_authorized(
         )
         .await?;
 
-        let can_descend_further = current_max_depth < DEFAULT_WALK_MAX_DEPTH
+        let can_descend_further = current_max_depth < target_max_depth
             && report.limit_reason == Some(WalkLimitReason::MaxDepth)
             && !frontier_dirs.is_empty();
 
         if !can_descend_further {
             if report.limit_reason == Some(WalkLimitReason::MaxDepth)
                 && frontier_dirs.is_empty()
-                && scope_depth < DEFAULT_WALK_MAX_DEPTH
+                && scope_depth < target_max_depth
             {
                 report.truncated = false;
                 report.limit_reason = None;

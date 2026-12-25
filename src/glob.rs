@@ -720,6 +720,7 @@ async fn run_local_confined_glob(
             include_hidden,
             respect_gitignore,
             max_entries: LOCAL_WALK_MAX_ENTRIES,
+            max_depth_below_scope: None,
             epochs,
         },
     )
@@ -805,6 +806,6 @@ pub(crate) fn is_fs_glob_unsupported(error: &SdkError) -> bool {
     matches!(error, SdkError::CapabilityDenied(msg) if msg.contains("fs_glob is not supported"))
 }
 
-fn is_fs_stat_unsupported(error: &SdkError) -> bool {
+pub(crate) fn is_fs_stat_unsupported(error: &SdkError) -> bool {
     matches!(error, SdkError::CapabilityDenied(msg) if msg.contains("fs_stat is not supported"))
 }

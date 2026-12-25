@@ -1,0 +1,581 @@
+//! `HostCapProxy`-mediated confined workspace tree builder (`build_workspace_tree_via_broker`).
+//!
+//! Strictly operates over [`oms_sdk::HostCapProxy`] callbacks with zero direct filesystem access
+//! (`R13`). Prefers `fs_glob` + bounded `fs_stat` mtime enrichment, falling back to a bounded
+//! recursive `fs_list` traversal only when the active broker reports `fs_glob` unsupported.
+
+use std::collections::BTreeSet;
+
+use oms_contracts::{
+    CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
+};
+use oms_platform_fs_safe::glob_match;
+use oms_sdk::{
+    HostFsGlobRequest, HostFsListRequest, HostFsReadRequest, HostFsStatRequest, SdkError,
+    ToolExecutionContext,
+};
+
+use crate::{
+    glob::{is_fs_glob_unsupported, is_fs_stat_unsupported},
+    glob_filter::{has_hidden_component, strip_scope_prefix},
+    workspace_tree::{
+        MAX_TREE_WALK_SCAN_ENTRIES, RawTreeEntry, RawTreeInput, ValidatedTreeConfig, WorkspaceTree,
+        WorkspaceTreeConfig, WorkspaceTreeEntryKind,
+    },
+    workspace_tree_assemble::assemble_workspace_tree,
+};
+
+/// Maximum entries fetched from a single broker `fs_glob` call (`CS-37`).
+const BROKER_TREE_GLOB_FETCH_CAP: u32 = 4_000;
+
+/// Maximum broker `fs_stat` calls issued to enrich mtimes in brokered tree mode (`CS-37`).
+const MAX_TREE_STAT_ENRICH_ENTRIES: usize = 512;
+
+/// Maximum broker `fs_list` calls issued in `fs_list`-only recursive broker fallback (`CS-37`).
+const MAX_TREE_BROKER_LIST_CALLS: usize = 256;
+
+/// Maximum entries requested per directory in `fs_list`-only broker fallback (`CS-37`).
+const BROKER_LIST_PER_DIR_CAP: u32 = 1_024;
+
+/// Maximum bytes read from a `.gitignore` file in `fs_list`-only broker fallback (`CS-37`).
+const MAX_BROKER_GITIGNORE_BYTES: u32 = 64 * 1024;
+
+/// Maximum stacked `.gitignore` rules retained during `fs_list`-only broker fallback (`CS-37`).
+const MAX_BROKER_GITIGNORE_RULES: usize = 1_024;
+
+/// Request parameters for [`build_workspace_tree_via_broker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokeredWorkspaceTreeRequest {
+    /// Authorized host root directory handle.
+    pub root_handle: ResourceHandleId,
+    /// Relative subdirectory beneath `root_handle` (`RelativeResourcePath::root()` for root).
+    pub relative_path: RelativeResourcePath,
+    /// Fencing lease epoch revalidated by the broker.
+    pub lease_epoch: LeaseEpoch,
+    /// Fencing policy epoch revalidated by the broker.
+    pub policy_epoch: PolicyEpoch,
+    /// Fencing capability epoch revalidated by the broker.
+    pub capability_epoch: CapabilityEpoch,
+}
+
+impl BrokeredWorkspaceTreeRequest {
+    /// Create a request anchored at the root of `root_handle` with initial fencing epochs.
+    pub fn at_root(root_handle: ResourceHandleId) -> Self {
+        Self {
+            root_handle,
+            relative_path: RelativeResourcePath::root(),
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        }
+    }
+
+    pub(crate) const fn epochs(&self) -> (LeaseEpoch, PolicyEpoch, CapabilityEpoch) {
+        (self.lease_epoch, self.policy_epoch, self.capability_epoch)
+    }
+}
+
+/// Build a confined, mtime-prioritized recursive [`WorkspaceTree`] strictly through an
+/// authorized [`oms_sdk::HostCapProxy`] without direct filesystem access (`R13`).
+///
+/// Prefers `HostCapProxy::fs_glob` (with bounded `fs_stat` mtime enrichment), falling back to a
+/// bounded recursive `fs_list` traversal only when the proxy explicitly reports `fs_glob`
+/// unsupported. Never swallows broker policy denials or stale fencing epochs (`CS-34`).
+pub async fn build_workspace_tree_via_broker(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    config: &WorkspaceTreeConfig,
+) -> Result<WorkspaceTree, SdkError> {
+    if ctx.cancel.is_cancelled() {
+        return Err(SdkError::Cancelled(
+            "workspace tree build cancelled before execution".into(),
+        ));
+    }
+    let validated = ValidatedTreeConfig::from_config(config)?;
+    run_broker_tree(ctx, req, &validated).await
+}
+
+pub(crate) async fn run_broker_tree(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    validated: &ValidatedTreeConfig,
+) -> Result<WorkspaceTree, SdkError> {
+    match try_broker_glob_tree(ctx, req, validated).await {
+        Ok(tree) => Ok(tree),
+        Err(err) if is_fs_glob_unsupported(&err) => run_broker_list_tree(ctx, req, validated).await,
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn try_broker_glob_tree(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    validated: &ValidatedTreeConfig,
+) -> Result<WorkspaceTree, SdkError> {
+    let fetch_limit = if validated.respect_gitignore {
+        BROKER_TREE_GLOB_FETCH_CAP
+    } else {
+        1
+    };
+
+    let resp = ctx
+        .host_caps
+        .fs_glob(HostFsGlobRequest {
+            root_handle: req.root_handle.clone(),
+            relative_path: req.relative_path.clone(),
+            pattern: "**/*".to_owned(),
+            max_results: fetch_limit,
+            include_hidden: validated.include_hidden,
+            lease_epoch: req.lease_epoch,
+            policy_epoch: req.policy_epoch,
+            capability_epoch: req.capability_epoch,
+        })
+        .await?;
+
+    if !validated.respect_gitignore {
+        return Err(SdkError::InvalidArgument(
+            "tree `respect_gitignore: false` is not supported when the active broker handles `fs_glob` because HostFsGlobRequest enforces `.gitignore` rules; omit `respect_gitignore` or register a direct confined root"
+                .into(),
+        ));
+    }
+
+    let mut entries = Vec::new();
+    let mut walk_hit_max_depth = false;
+    let mut depth_limited_dirs = BTreeSet::new();
+
+    for entry in resp.entries {
+        let Some(rel_under_scope) =
+            strip_scope_prefix(&req.relative_path, entry.relative_path.as_str())
+        else {
+            continue;
+        };
+        if !validated.include_hidden && has_hidden_component(rel_under_scope) {
+            continue;
+        }
+        let kind = WorkspaceTreeEntryKind::from_host_kind(entry.kind);
+        if validated.is_excluded(rel_under_scope, kind) {
+            continue;
+        }
+        let depth = rel_under_scope.split('/').count();
+        if depth > validated.max_depth {
+            walk_hit_max_depth = true;
+            if let Some(ancestor) = ancestor_at_depth(rel_under_scope, validated.max_depth) {
+                depth_limited_dirs.insert(ancestor.to_owned());
+            }
+            continue;
+        }
+        entries.push(RawTreeEntry {
+            rel_path: rel_under_scope.to_owned(),
+            kind,
+            byte_size: entry.byte_size,
+            modified_unix_ms: None,
+        });
+    }
+
+    enrich_entries_via_fs_stat(ctx, req, &mut entries).await?;
+
+    let root_label = if req.relative_path.is_root() {
+        ".".to_owned()
+    } else {
+        req.relative_path.as_str().to_owned()
+    };
+
+    Ok(assemble_workspace_tree(
+        RawTreeInput {
+            root_label,
+            entries,
+            walk_hit_max_depth,
+            walk_hit_max_entries: false,
+            broker_truncated: resp.truncated,
+            depth_limited_dirs,
+        },
+        validated,
+    ))
+}
+
+struct BrokerListFrame {
+    scope_rel: String,
+    full_rel: RelativeResourcePath,
+    depth: usize,
+    prev_gitignore_len: usize,
+}
+
+async fn run_broker_list_tree(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    validated: &ValidatedTreeConfig,
+) -> Result<WorkspaceTree, SdkError> {
+    let mut entries = Vec::new();
+    let mut depth_limited_dirs = BTreeSet::new();
+    let mut walk_hit_max_depth = false;
+    let mut walk_hit_max_entries = false;
+    let mut broker_truncated = false;
+    let mut list_calls: usize = 0;
+
+    let mut gitignore_rules: Vec<SimpleGitignoreRule> = Vec::new();
+    let mut stack = vec![BrokerListFrame {
+        scope_rel: String::new(),
+        full_rel: req.relative_path.clone(),
+        depth: 0,
+        prev_gitignore_len: 0,
+    }];
+
+    while let Some(frame) = stack.pop() {
+        gitignore_rules.truncate(frame.prev_gitignore_len);
+        if ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "tree cancelled during broker directory listing".into(),
+            ));
+        }
+        if list_calls >= MAX_TREE_BROKER_LIST_CALLS {
+            broker_truncated = true;
+            break;
+        }
+        list_calls = list_calls.saturating_add(1);
+
+        let resp = ctx
+            .host_caps
+            .fs_list(HostFsListRequest {
+                root_handle: req.root_handle.clone(),
+                relative_path: frame.full_rel.clone(),
+                max_entries: BROKER_LIST_PER_DIR_CAP,
+                lease_epoch: req.lease_epoch,
+                policy_epoch: req.policy_epoch,
+                capability_epoch: req.capability_epoch,
+            })
+            .await?;
+
+        if resp.truncated {
+            broker_truncated = true;
+        }
+
+        if validated.respect_gitignore
+            && resp
+                .entries
+                .iter()
+                .any(|entry| !entry.is_dir && entry.name == ".gitignore")
+        {
+            load_broker_gitignore_rules(
+                ctx,
+                req,
+                &frame.full_rel,
+                &frame.scope_rel,
+                &mut gitignore_rules,
+            )
+            .await?;
+        }
+
+        let child_depth = frame.depth.saturating_add(1);
+        let rules_len_for_children = gitignore_rules.len();
+        let mut child_dirs = Vec::new();
+
+        for dir_entry in resp.entries {
+            if dir_entry.name.is_empty()
+                || dir_entry.name == "."
+                || dir_entry.name == ".."
+                || dir_entry
+                    .name
+                    .bytes()
+                    .any(|byte| matches!(byte, b'/' | b'\\' | 0))
+            {
+                continue;
+            }
+            if !validated.include_hidden && dir_entry.name.starts_with('.') {
+                continue;
+            }
+            if validated.respect_gitignore && dir_entry.name == ".git" {
+                continue;
+            }
+            let rel_under_scope = if frame.scope_rel.is_empty() {
+                dir_entry.name.clone()
+            } else {
+                format!("{}/{}", frame.scope_rel, dir_entry.name)
+            };
+            let kind = if dir_entry.is_dir {
+                WorkspaceTreeEntryKind::Directory
+            } else {
+                WorkspaceTreeEntryKind::File
+            };
+            if validated.is_excluded(&rel_under_scope, kind) {
+                continue;
+            }
+            if validated.respect_gitignore
+                && is_gitignored(
+                    &gitignore_rules,
+                    &rel_under_scope,
+                    &dir_entry.name,
+                    dir_entry.is_dir,
+                )
+            {
+                continue;
+            }
+
+            if validated.max_depth == 0 {
+                walk_hit_max_depth = true;
+                break;
+            }
+
+            if entries.len() >= MAX_TREE_WALK_SCAN_ENTRIES {
+                walk_hit_max_entries = true;
+                break;
+            }
+
+            entries.push(RawTreeEntry {
+                rel_path: rel_under_scope.clone(),
+                kind,
+                byte_size: if dir_entry.is_dir {
+                    0
+                } else {
+                    dir_entry.byte_size
+                },
+                modified_unix_ms: None,
+            });
+
+            if dir_entry.is_dir {
+                if child_depth >= validated.max_depth {
+                    walk_hit_max_depth = true;
+                    depth_limited_dirs.insert(rel_under_scope);
+                } else {
+                    let full_child_str = if req.relative_path.is_root() {
+                        rel_under_scope.clone()
+                    } else {
+                        format!("{}/{rel_under_scope}", req.relative_path.as_str())
+                    };
+                    if let Ok(full_child) = RelativeResourcePath::parse(&full_child_str) {
+                        child_dirs.push(BrokerListFrame {
+                            scope_rel: rel_under_scope,
+                            full_rel: full_child,
+                            depth: child_depth,
+                            prev_gitignore_len: rules_len_for_children,
+                        });
+                    }
+                }
+            }
+        }
+
+        if walk_hit_max_entries || validated.max_depth == 0 {
+            break;
+        }
+        // Push in reverse so lexical DFS pops in ascending order.
+        for child_frame in child_dirs.into_iter().rev() {
+            stack.push(child_frame);
+        }
+    }
+
+    enrich_entries_via_fs_stat(ctx, req, &mut entries).await?;
+
+    let root_label = if req.relative_path.is_root() {
+        ".".to_owned()
+    } else {
+        req.relative_path.as_str().to_owned()
+    };
+
+    Ok(assemble_workspace_tree(
+        RawTreeInput {
+            root_label,
+            entries,
+            walk_hit_max_depth,
+            walk_hit_max_entries,
+            broker_truncated,
+            depth_limited_dirs,
+        },
+        validated,
+    ))
+}
+
+async fn enrich_entries_via_fs_stat(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    entries: &mut [RawTreeEntry],
+) -> Result<(), SdkError> {
+    let stat_limit = entries.len().min(MAX_TREE_STAT_ENRICH_ENTRIES);
+    for entry in entries.iter_mut().take(stat_limit) {
+        if ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "tree cancelled during mtime stat enrichment".into(),
+            ));
+        }
+        let full_path_str = if req.relative_path.is_root() {
+            entry.rel_path.clone()
+        } else {
+            format!("{}/{}", req.relative_path.as_str(), entry.rel_path)
+        };
+        let Ok(rel_path) = RelativeResourcePath::parse(&full_path_str) else {
+            continue;
+        };
+        match ctx
+            .host_caps
+            .fs_stat(HostFsStatRequest {
+                root_handle: req.root_handle.clone(),
+                relative_path: rel_path,
+                lease_epoch: req.lease_epoch,
+                policy_epoch: req.policy_epoch,
+                capability_epoch: req.capability_epoch,
+            })
+            .await
+        {
+            Ok(stat) => {
+                if let Some(mtime) = stat.modified_unix_ms {
+                    entry.modified_unix_ms = Some(mtime);
+                }
+                if let Some(kind) = stat.kind {
+                    entry.kind = WorkspaceTreeEntryKind::from_host_kind(kind);
+                }
+            }
+            Err(SdkError::StaleEpoch(msg)) => return Err(SdkError::StaleEpoch(msg)),
+            Err(SdkError::Cancelled(msg)) => return Err(SdkError::Cancelled(msg)),
+            Err(err) if is_fs_stat_unsupported(&err) => break,
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn ancestor_at_depth(rel_path: &str, depth: usize) -> Option<&str> {
+    if depth == 0 {
+        return None;
+    }
+    let mut seen: usize = 0;
+    for (idx, ch) in rel_path.char_indices() {
+        if ch == '/' {
+            seen = seen.saturating_add(1);
+            if seen == depth {
+                return rel_path.get(..idx);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct SimpleGitignoreRule {
+    negated: bool,
+    dir_only: bool,
+    match_basename: bool,
+    base_prefix: Option<String>,
+    pattern: String,
+}
+
+impl SimpleGitignoreRule {
+    fn parse(raw: &str, base_prefix: Option<&str>) -> Option<Self> {
+        let trimmed = raw.trim_end_matches('\r').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let (negated, after_bang) = match trimmed.strip_prefix('!') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            Some(_) => return None,
+            None => (false, trimmed),
+        };
+        let (dir_only, after_slash) = match after_bang.strip_suffix('/') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            Some(_) => return None,
+            None => (false, after_bang),
+        };
+        let (anchored, core) = match after_slash.strip_prefix('/') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            Some(_) => return None,
+            None => (false, after_slash),
+        };
+        let match_basename = !anchored && !core.contains('/');
+        Some(Self {
+            negated,
+            dir_only,
+            match_basename,
+            base_prefix: base_prefix
+                .filter(|pref| !pref.is_empty())
+                .map(str::to_owned),
+            pattern: core.to_owned(),
+        })
+    }
+
+    fn matches(&self, rel_path: &str, basename: &str, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        let scoped = match self.base_prefix.as_deref() {
+            Some(prefix) => {
+                let Some(rest) = rel_path
+                    .strip_prefix(prefix)
+                    .and_then(|tail| tail.strip_prefix('/'))
+                else {
+                    return false;
+                };
+                rest
+            }
+            None => rel_path,
+        };
+        if self.match_basename {
+            glob_match(&self.pattern, basename)
+        } else {
+            glob_match(&self.pattern, scoped)
+        }
+    }
+}
+
+async fn load_broker_gitignore_rules(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    dir_full_rel: &RelativeResourcePath,
+    dir_scope_rel: &str,
+    out_rules: &mut Vec<SimpleGitignoreRule>,
+) -> Result<(), SdkError> {
+    if out_rules.len() >= MAX_BROKER_GITIGNORE_RULES {
+        return Ok(());
+    }
+    let gitignore_str = if dir_full_rel.is_root() {
+        ".gitignore".to_owned()
+    } else {
+        format!("{}/.gitignore", dir_full_rel.as_str())
+    };
+    let Ok(gitignore_path) = RelativeResourcePath::parse(&gitignore_str) else {
+        return Ok(());
+    };
+
+    let resp = match ctx
+        .host_caps
+        .fs_read(HostFsReadRequest {
+            root_handle: req.root_handle.clone(),
+            relative_path: gitignore_path,
+            offset: 0,
+            max_bytes: MAX_BROKER_GITIGNORE_BYTES,
+            lease_epoch: req.lease_epoch,
+            policy_epoch: req.policy_epoch,
+            capability_epoch: req.capability_epoch,
+        })
+        .await
+    {
+        Ok(resp) => resp,
+        Err(SdkError::NotFound(_)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    let Ok(text) = std::str::from_utf8(&resp.content) else {
+        return Ok(());
+    };
+    let prefix_opt = (!dir_scope_rel.is_empty()).then_some(dir_scope_rel);
+    for line in text.lines() {
+        if out_rules.len() >= MAX_BROKER_GITIGNORE_RULES {
+            break;
+        }
+        if let Some(rule) = SimpleGitignoreRule::parse(line, prefix_opt) {
+            out_rules.push(rule);
+        }
+    }
+    Ok(())
+}
+
+fn is_gitignored(
+    rules: &[SimpleGitignoreRule],
+    rel_path: &str,
+    basename: &str,
+    is_dir: bool,
+) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.matches(rel_path, basename, is_dir) {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
