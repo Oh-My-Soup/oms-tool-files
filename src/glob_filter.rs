@@ -125,9 +125,20 @@ impl GlobFilterSet {
         }
     }
 
-    /// Returns `true` when `rel_path` matches at least one include pattern (or `includes` is empty)
-    /// and does NOT match any exclusion pattern.
+    /// Returns `true` when `rel_path` (treated as a non-directory entry) matches at least one
+    /// include pattern (or `includes` is empty) and does NOT match any exclusion pattern.
+    ///
+    /// Use [`Self::matches_entry`] when the caller knows whether `rel_path` is a directory so
+    /// trailing-slash directory-only exclusions (such as `foo/`) apply identically to
+    /// `walk_confined`.
     pub fn matches(&self, rel_path: &str) -> bool {
+        self.matches_entry(rel_path, false)
+    }
+
+    /// Returns `true` when `rel_path` (with `is_dir` indicating whether the leaf entry is a
+    /// directory) matches at least one include pattern (or `includes` is empty) and does NOT
+    /// match any exclusion pattern.
+    pub fn matches_entry(&self, rel_path: &str, is_dir: bool) -> bool {
         let included = if self.includes.is_empty() {
             true
         } else {
@@ -141,22 +152,25 @@ impl GlobFilterSet {
         !self
             .excludes
             .iter()
-            .any(|pattern| matches_exclude_pattern(pattern, rel_path))
+            .any(|pattern| matches_exclude_pattern(pattern, rel_path, is_dir))
     }
 
     /// Convert exclusions into `oms_platform_fs_safe::WalkConfig::exclude_patterns` format
-    /// (positive exclude rules without leading `!` or redundant `./`).
+    /// (positive exclude rules without leading `!`, redundant `./`, or repeated boundary slashes,
+    /// preserving a single leading `/` for anchored rules and a single trailing `/` for
+    /// directory-only rules).
     pub fn walk_exclude_patterns(&self) -> Vec<String> {
         self.excludes
             .iter()
-            .map(|pattern| {
-                let mut stripped = pattern.as_str();
-                while let Some(rest) = stripped.strip_prefix("./") {
-                    stripped = rest;
+            .filter_map(|pattern| {
+                let shape = parse_exclude_shape(pattern);
+                if shape.core.is_empty() {
+                    return None;
                 }
-                stripped.to_owned()
+                let prefix = if shape.anchored { "/" } else { "" };
+                let suffix = if shape.dir_only { "/" } else { "" };
+                Some(format!("{prefix}{}{suffix}", shape.core))
             })
-            .filter(|pattern| !pattern.is_empty())
             .collect()
     }
 }
@@ -233,13 +247,34 @@ fn split_glob_tokens(input: &str) -> Vec<&str> {
     tokens
 }
 
-/// Strip redundant leading `./`, leading `/`, and trailing `/` from a glob pattern.
-fn normalize_glob_pattern_str(pattern: &str) -> &str {
+/// Parsed structural modifiers of a positive exclusion pattern.
+struct ExcludePatternShape<'pat> {
+    anchored: bool,
+    dir_only: bool,
+    core: &'pat str,
+}
+
+/// Strip redundant leading `./` prefixes and extract anchored (leading `/`), directory-only
+/// (trailing `/`), and core glob text from a positive exclusion pattern.
+fn parse_exclude_shape(pattern: &str) -> ExcludePatternShape<'_> {
     let mut trimmed = pattern;
     while let Some(rest) = trimmed.strip_prefix("./") {
         trimmed = rest;
     }
-    trimmed.trim_end_matches('/').trim_start_matches('/')
+    let dir_only = trimmed.ends_with('/');
+    let without_trailing = trimmed.trim_end_matches('/');
+    let anchored = without_trailing.starts_with('/');
+    let core = without_trailing.trim_start_matches('/');
+    ExcludePatternShape {
+        anchored,
+        dir_only,
+        core,
+    }
+}
+
+/// Strip redundant leading `./`, leading `/`, and trailing `/` from a glob pattern.
+fn normalize_glob_pattern_str(pattern: &str) -> &str {
+    parse_exclude_shape(pattern).core
 }
 
 /// Validate glob syntax and byte bounds fail-closed (`CS-34`, `CS-37`).
@@ -261,14 +296,20 @@ fn validate_glob_pattern(pattern: &str) -> Result<(), SdkError> {
         ));
     }
     let normalized = normalize_glob_pattern_str(pattern);
+    if normalized.is_empty() {
+        return Err(SdkError::InvalidArgument(format!(
+            "malformed glob pattern `{pattern}`: pattern must contain a non-empty path segment"
+        )));
+    }
     if pattern.starts_with('!') || normalized.starts_with('!') {
         return Err(SdkError::InvalidArgument(format!(
             "malformed glob pattern `{pattern}`: unexpected leading `!` (use a single leading `!` for exclusion, or `\\!` for a literal `!`)"
         )));
     }
 
-    // Verify balanced brackets/braces and no trailing escape.
-    let mut chars = pattern.chars().peekable();
+    // Verify balanced brackets/braces and no trailing escape against the normalized core pattern
+    // (catching slash-after-backslash inputs such as `foo\/` consistently with `walk_confined`).
+    let mut chars = normalized.chars().peekable();
     let mut brace_depth: usize = 0;
     let mut in_class = false;
     let mut class_first = false;
@@ -347,27 +388,51 @@ fn matches_include_pattern(pattern: &str, rel_path: &str) -> bool {
     glob_match(normalized, rel_path)
 }
 
-/// Match `rel_path` against a positive form of an exclusion pattern (`!glob`).
+/// Match `rel_path` (with `is_dir` indicating whether `rel_path` itself is a directory) against
+/// a positive form of an exclusion pattern (`!glob`).
 ///
-/// Patterns without `/` (such as `target` or `*.bak`) exclude any path whose basename OR any
-/// ancestor directory segment matches. Patterns with `/` exclude exact matches and descendants
-/// beneath a matched directory prefix.
-fn matches_exclude_pattern(pattern: &str, rel_path: &str) -> bool {
-    let normalized = normalize_glob_pattern_str(pattern);
-    if normalized.is_empty() {
+/// Mirrors `oms_platform_fs_safe::walk_confined` `ExcludeRule` semantics:
+/// - Trailing `/` marks the rule directory-only: non-directory leaf entries matching the pattern
+///   are preserved, while matching directories and any descendants beneath a matching ancestor
+///   directory are excluded.
+/// - Patterns without a leading or interior `/` (such as `target`, `foo/`, or `*.bak`) match
+///   individual path segments: any matching ancestor directory segment excludes the entry, and
+///   the final segment excludes the entry unless the rule is directory-only and `!is_dir`.
+/// - Anchored patterns (leading `/`) and patterns containing `/` match against full relative
+///   paths: any matching ancestor directory prefix excludes the entry, and the full path excludes
+///   the entry unless the rule is directory-only and `!is_dir`.
+fn matches_exclude_pattern(pattern: &str, rel_path: &str, is_dir: bool) -> bool {
+    let shape = parse_exclude_shape(pattern);
+    if shape.core.is_empty() {
         return false;
     }
-    if !normalized.contains('/') {
-        return rel_path
-            .split('/')
-            .any(|segment| glob_match(normalized, segment));
+    if !shape.anchored && !shape.core.contains('/') {
+        let mut segments = rel_path.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            let is_final = segments.peek().is_none();
+            if is_final && shape.dir_only && !is_dir {
+                continue;
+            }
+            if glob_match(shape.core, segment) {
+                return true;
+            }
+        }
+        return false;
     }
-    if glob_match(normalized, rel_path) {
-        return true;
+
+    for (slash_idx, ch) in rel_path.char_indices() {
+        if ch == '/' {
+            if let Some(ancestor) = rel_path.get(..slash_idx) {
+                if glob_match(shape.core, ancestor) {
+                    return true;
+                }
+            }
+        }
     }
-    rel_path
-        .strip_prefix(normalized)
-        .is_some_and(|prefix_rest| prefix_rest.starts_with('/'))
+    if shape.dir_only && !is_dir {
+        return false;
+    }
+    glob_match(shape.core, rel_path)
 }
 
 /// Returns `true` when any slash-separated segment of `rel_path` is a dotfile or hidden directory

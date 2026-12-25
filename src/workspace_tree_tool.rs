@@ -27,7 +27,6 @@ use serde::Deserialize;
 
 use crate::{
     DEFAULT_ROOT_HANDLE, extract_fencing_epochs,
-    glob::is_fs_glob_unsupported,
     glob_filter::{
         AuthorizedWalkParams, has_hidden_component, strip_scope_prefix, walk_confined_authorized,
     },
@@ -420,20 +419,18 @@ impl Tool for WorkspaceTreeTool {
                 // `FallbackWhenUnsupported` with `max_depth > 1`: hit `HostCapProxy::fs_glob`
                 // first so broker policy denials and stale fencing epochs are never bypassed
                 // (`R13`, `B3`, `CS-34`).
-                match try_broker_glob_tree(
+                if let Some(built) = try_broker_glob_tree(
                     &ctx,
                     &broker_req,
                     &validated,
                     &invocation.granted_capabilities,
                 )
-                .await
+                .await?
                 {
-                    Ok(built) => built,
-                    Err(err) if is_fs_glob_unsupported(&err) => {
-                        authorize_local_tree(&ctx, &broker_req).await?;
-                        run_local_confined_tree(&ctx, &local.dir, &broker_req, &validated).await?
-                    }
-                    Err(err) => return Err(err),
+                    built
+                } else {
+                    authorize_local_tree(&ctx, &broker_req).await?;
+                    run_local_confined_tree(&ctx, &local.dir, &broker_req, &validated).await?
                 }
             }
             None => {

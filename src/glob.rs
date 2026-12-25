@@ -589,7 +589,7 @@ async fn run_broker_glob_postprocess(
         if !include_hidden && has_hidden_component(rel_under_scope) {
             continue;
         }
-        if !filter_set.matches(rel_under_scope) {
+        if !filter_set.matches_entry(rel_under_scope, entry.kind == HostFsEntryKind::Directory) {
             continue;
         }
         matched.push(RankedGlobEntry {
@@ -735,7 +735,10 @@ async fn run_local_confined_glob(
         let Some(rel_under_scope) = strip_scope_prefix(scope_dir, &walk_entry.rel_path) else {
             continue;
         };
-        if !filter_set.matches(rel_under_scope) {
+        if !filter_set.matches_entry(
+            rel_under_scope,
+            walk_entry.file_type == EntryKind::Directory,
+        ) {
             continue;
         }
         let modified_unix_ms = walk_entry

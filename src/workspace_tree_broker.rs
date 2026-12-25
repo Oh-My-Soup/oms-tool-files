@@ -109,12 +109,9 @@ pub(crate) async fn run_broker_tree(
     if validated.max_depth <= 1 {
         return run_broker_list_tree(ctx, req, validated, granted_capabilities).await;
     }
-    match try_broker_glob_tree(ctx, req, validated, granted_capabilities).await {
-        Ok(tree) => Ok(tree),
-        Err(err) if is_fs_glob_unsupported(&err) => {
-            run_broker_list_tree(ctx, req, validated, granted_capabilities).await
-        }
-        Err(err) => Err(err),
+    match try_broker_glob_tree(ctx, req, validated, granted_capabilities).await? {
+        Some(tree) => Ok(tree),
+        None => run_broker_list_tree(ctx, req, validated, granted_capabilities).await,
     }
 }
 
@@ -123,9 +120,11 @@ pub(crate) async fn try_broker_glob_tree(
     req: &BrokeredWorkspaceTreeRequest,
     validated: &ValidatedTreeConfig,
     granted_capabilities: &[CapabilitySpec],
-) -> Result<WorkspaceTree, SdkError> {
+) -> Result<Option<WorkspaceTree>, SdkError> {
     if validated.max_depth <= 1 {
-        return run_broker_list_tree(ctx, req, validated, granted_capabilities).await;
+        return run_broker_list_tree(ctx, req, validated, granted_capabilities)
+            .await
+            .map(Some);
     }
 
     let fetch_limit = if validated.respect_gitignore {
@@ -134,25 +133,34 @@ pub(crate) async fn try_broker_glob_tree(
         1
     };
 
-    let resp = ctx
+    let resp = match ctx
         .host_caps
         .fs_glob(HostFsGlobRequest {
             root_handle: req.root_handle.clone(),
             relative_path: req.relative_path.clone(),
             pattern: "**/*".to_owned(),
             max_results: fetch_limit,
-            include_hidden: validated.include_hidden,
+            include_hidden: validated.walk_include_hidden(&req.relative_path),
             lease_epoch: req.lease_epoch,
             policy_epoch: req.policy_epoch,
             capability_epoch: req.capability_epoch,
         })
-        .await?;
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) if is_fs_glob_unsupported(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
 
     if !validated.respect_gitignore {
         return Err(SdkError::InvalidArgument(
             "tree `respect_gitignore: false` is not supported when the active broker handles `fs_glob` because HostFsGlobRequest enforces `.gitignore` rules; omit `respect_gitignore` or register a direct confined root"
                 .into(),
         ));
+    }
+
+    if !req.relative_path.is_root() {
+        validate_broker_scope_dir(ctx, req, granted_capabilities).await?;
     }
 
     let mut entries = Vec::new();
@@ -213,7 +221,7 @@ pub(crate) async fn try_broker_glob_tree(
         req.relative_path.as_str().to_owned()
     };
 
-    Ok(assemble_workspace_tree(
+    Ok(Some(assemble_workspace_tree(
         RawTreeInput {
             root_label,
             entries,
@@ -223,7 +231,39 @@ pub(crate) async fn try_broker_glob_tree(
             depth_limited_dirs,
         },
         validated,
-    ))
+    )))
+}
+
+async fn validate_broker_scope_dir(
+    ctx: &ToolExecutionContext,
+    req: &BrokeredWorkspaceTreeRequest,
+    granted_capabilities: &[CapabilitySpec],
+) -> Result<(), SdkError> {
+    if ctx.cancel.is_cancelled() {
+        return Err(SdkError::Cancelled(
+            "tree cancelled during broker scope validation".into(),
+        ));
+    }
+    if !granted_capabilities.is_empty()
+        && !authorize_fs_list(granted_capabilities, &req.root_handle, &req.relative_path)
+    {
+        return Err(SdkError::CapabilityDenied(format!(
+            "tree scope directory `{}` on root `{}` denied by granted capabilities",
+            req.relative_path.as_str(),
+            req.root_handle
+        )));
+    }
+    ctx.host_caps
+        .fs_list(HostFsListRequest {
+            root_handle: req.root_handle.clone(),
+            relative_path: req.relative_path.clone(),
+            max_entries: 1,
+            lease_epoch: req.lease_epoch,
+            policy_epoch: req.policy_epoch,
+            capability_epoch: req.capability_epoch,
+        })
+        .await
+        .map(|_| ())
 }
 
 struct BrokerListFrame {
@@ -661,7 +701,145 @@ fn is_gitignored(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use oms_contracts::{FsConstraints, LogicalCallId};
+    use oms_sdk::{
+        CancelSignal, EarlierSettled, HostCapProxy, HostFsGlobResponse, HostFsListResponse,
+        HostFsReadResponse, ProgressReporter,
+    };
+
     use super::*;
+
+    struct ScopeCheckStubBroker {
+        list_calls: AtomicU64,
+        glob_error: Option<SdkError>,
+        list_error: Option<SdkError>,
+    }
+
+    impl ScopeCheckStubBroker {
+        fn new() -> Self {
+            Self {
+                list_calls: AtomicU64::new(0),
+                glob_error: None,
+                list_error: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HostCapProxy for ScopeCheckStubBroker {
+        async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+            Err(SdkError::CapabilityDenied("unused".into()))
+        }
+
+        async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(ref err) = self.list_error {
+                return Err(err.clone());
+            }
+            Ok(HostFsListResponse {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+
+        async fn fs_glob(&self, _req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+            if let Some(ref err) = self.glob_error {
+                return Err(err.clone());
+            }
+            Ok(HostFsGlobResponse {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    fn make_ctx(proxy: Arc<dyn HostCapProxy>) -> ToolExecutionContext {
+        ToolExecutionContext {
+            host_caps: proxy,
+            progress: ProgressReporter::noop(LogicalCallId::new(1)),
+            cancel: CancelSignal::never(),
+            earlier_settled: EarlierSettled::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn try_broker_glob_tree_enforces_authorize_fs_list_and_isolates_unsupported_glob() {
+        let root_handle = ResourceHandleId::new("workspace").unwrap();
+        let req = BrokeredWorkspaceTreeRequest {
+            root_handle: root_handle.clone(),
+            relative_path: RelativeResourcePath::parse("src").unwrap(),
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+        let validated = ValidatedTreeConfig::from_config(&WorkspaceTreeConfig::default()).unwrap();
+
+        // Non-empty grants denying `fs_list` on `src` must fail closed before calling `fs_list`.
+        let root_only_grant = vec![CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: false,
+                allowed_extensions: Vec::new(),
+            },
+        }];
+        let stub = Arc::new(ScopeCheckStubBroker::new());
+        let denied =
+            try_broker_glob_tree(&make_ctx(stub.clone()), &req, &validated, &root_only_grant)
+                .await
+                .expect_err("disallowed scope grant must fail closed");
+        assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+        assert_eq!(stub.list_calls.load(Ordering::Relaxed), 0);
+
+        // Matching scoped grant authorizes the `fs_list` scope validation call.
+        let scoped_grant = vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        }];
+        let ok = try_broker_glob_tree(&make_ctx(stub.clone()), &req, &validated, &scoped_grant)
+            .await
+            .expect("matching scoped grant must succeed");
+        assert!(ok.is_some());
+        assert_eq!(stub.list_calls.load(Ordering::Relaxed), 1);
+
+        // Unsupported `fs_glob` returns `Ok(None)` without calling `fs_list`.
+        let mut unsupported_broker = ScopeCheckStubBroker::new();
+        unsupported_broker.glob_error = Some(SdkError::CapabilityDenied(
+            "fs_glob is not supported by this broker".into(),
+        ));
+        let unsupported_broker = Arc::new(unsupported_broker);
+        let fallback =
+            try_broker_glob_tree(&make_ctx(unsupported_broker.clone()), &req, &validated, &[])
+                .await
+                .expect("unsupported fs_glob must signal fallback via Ok(None)");
+        assert!(fallback.is_none());
+        assert_eq!(unsupported_broker.list_calls.load(Ordering::Relaxed), 0);
+
+        // A post-glob `fs_list` error whose message mentions `fs_glob is not supported` must
+        // propagate as `Err` rather than masquerading as an unsupported-glob fallback.
+        let mut tricky_list = ScopeCheckStubBroker::new();
+        tricky_list.list_error = Some(SdkError::CapabilityDenied(
+            "symlink blocked: fs_glob is not supported".into(),
+        ));
+        let err = try_broker_glob_tree(&make_ctx(Arc::new(tricky_list)), &req, &validated, &[])
+            .await
+            .expect_err("post-glob fs_list error must fail closed");
+        assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    }
 
     #[test]
     fn simple_gitignore_rule_treats_anchored_and_double_bang_leading_exclamation_as_literal() {

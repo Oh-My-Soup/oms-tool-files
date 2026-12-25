@@ -1072,3 +1072,55 @@ fn glob_filter_rejects_double_bang_exclusion_inversion_and_supports_escaped_bang
     assert!(parsed.matches("foo,bar.txt"));
     assert!(!parsed.matches("foo"));
 }
+
+#[test]
+fn glob_filter_honors_dir_only_and_anchored_exclusions_and_rejects_slash_only_patterns() {
+    for bad in ["/", "//", "///", "./", "././", ".//", "!/", r"foo\/"] {
+        let err = GlobFilterSet::parse(Some(bad), None, None)
+            .expect_err("slash-only or dangling-escape inline pattern must fail closed");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for inline {bad:?}, got {err:?}"
+        );
+        let extra = vec![bad.to_owned()];
+        let excl_err = GlobFilterSet::parse(None, None, Some(&extra))
+            .expect_err("slash-only or dangling-escape exclude pattern must fail closed");
+        assert!(
+            matches!(excl_err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for exclude {bad:?}, got {excl_err:?}"
+        );
+    }
+
+    // Directory-only trailing slash preserves regular files while excluding directories and descendants.
+    let dir_only = GlobFilterSet::parse(None, None, Some(&["foo/".to_owned()])).unwrap();
+    assert!(dir_only.matches("foo"));
+    assert!(dir_only.matches("sub/foo"));
+    assert!(!dir_only.matches_entry("foo", true));
+    assert!(!dir_only.matches_entry("sub/foo", true));
+    assert!(!dir_only.matches("foo/bar.rs"));
+    assert!(!dir_only.matches("sub/foo/bar.rs"));
+
+    // Leading slash anchors the exclusion to the scan root.
+    let anchored_dir = GlobFilterSet::parse(None, None, Some(&["/foo/".to_owned()])).unwrap();
+    assert!(anchored_dir.matches("foo"));
+    assert!(!anchored_dir.matches_entry("foo", true));
+    assert!(!anchored_dir.matches("foo/bar.rs"));
+    assert!(anchored_dir.matches_entry("sub/foo", true));
+    assert!(anchored_dir.matches("sub/foo/bar.rs"));
+
+    // Path-containing directory-only wildcard exclusion matches ancestor directory prefixes.
+    let wildcard_dir = GlobFilterSet::parse(None, None, Some(&["a/*/foo/".to_owned()])).unwrap();
+    assert!(wildcard_dir.matches("a/x/foo"));
+    assert!(!wildcard_dir.matches_entry("a/x/foo", true));
+    assert!(!wildcard_dir.matches("a/x/foo/leaf.rs"));
+    assert!(wildcard_dir.matches_entry("b/x/foo", true));
+
+    // `walk_exclude_patterns` normalizes repeated boundary slashes and redundant `./` prefixes.
+    let normalized = GlobFilterSet::parse(
+        None,
+        None,
+        Some(&["//foo//".to_owned(), "./bar/".to_owned()]),
+    )
+    .unwrap();
+    assert_eq!(normalized.walk_exclude_patterns(), vec!["/foo/", "bar/"]);
+}

@@ -422,7 +422,9 @@ impl ValidatedTreeConfig {
         if self.use_default_ignores && is_default_ignored_path(rel_under_scope, kind) {
             return true;
         }
-        !self.exclude_filter.matches(rel_under_scope)
+        !self
+            .exclude_filter
+            .matches_entry(rel_under_scope, kind == WorkspaceTreeEntryKind::Directory)
     }
 }
 

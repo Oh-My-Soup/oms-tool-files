@@ -21,7 +21,9 @@ use oms_contracts::{
     MountMode, PolicyEpoch, RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId,
     ToolInvocation, TurnId,
 };
-use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError, SafeDir, glob_match};
+use oms_platform_fs_safe::{
+    ConfinedRoot, DEFAULT_WALK_MAX_DEPTH, EntryKind, FsSafeError, SafeDir, WalkConfig, glob_match,
+};
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, HostCapProxy, HostFsDirEntry,
     HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse, HostFsListRequest,
@@ -2258,4 +2260,853 @@ async fn workspace_tree_broker_handles_literal_bang_gitignore_stat_reclassificat
         single_line_capped.rendered
     );
     assert!(single_line_capped.rendered.lines().count() <= 1);
+}
+
+/// Real `ConfinedRoot`-backed broker implementing `fs_glob`, `fs_list`, `fs_stat`, and `fs_read`,
+/// mirroring production `HostFsBroker::fs_glob` (walks from root with `follow_symlinks: false`,
+/// honors `req.include_hidden`, and filters via anchor prefix without statting `req.relative_path`).
+struct ConfinedGlobListBroker {
+    allowed_root: ResourceHandleId,
+    expected_lease: LeaseEpoch,
+    confined_root: ConfinedRoot,
+    list_calls: AtomicU64,
+}
+
+impl ConfinedGlobListBroker {
+    fn new(allowed_root: &str, lease: u64, root_path: &Path) -> Self {
+        Self {
+            allowed_root: ResourceHandleId::new(allowed_root).unwrap(),
+            expected_lease: LeaseEpoch::new(lease),
+            confined_root: ConfinedRoot::open(root_path).unwrap(),
+            list_calls: AtomicU64::new(0),
+        }
+    }
+
+    fn check_request(&self, root: &ResourceHandleId, lease: LeaseEpoch) -> Result<(), SdkError> {
+        if root != &self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unauthorized root".into()));
+        }
+        if lease != self.expected_lease {
+            return Err(SdkError::StaleEpoch("stale lease_epoch".into()));
+        }
+        Ok(())
+    }
+
+    const fn map_kind(kind: EntryKind) -> HostFsEntryKind {
+        match kind {
+            EntryKind::File => HostFsEntryKind::File,
+            EntryKind::Directory => HostFsEntryKind::Directory,
+            EntryKind::Symlink => HostFsEntryKind::Symlink,
+            EntryKind::Other => HostFsEntryKind::Other,
+        }
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for ConfinedGlobListBroker {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.check_request(&req.root_handle, req.lease_epoch)?;
+        let bounded = self
+            .confined_root
+            .read_file_bounded(req.relative_path.as_str(), req.max_bytes as usize)
+            .map_err(ConfinedListReadBroker::map_err)?;
+        Ok(HostFsReadResponse {
+            content: bounded.bytes,
+            eof: !bounded.truncated,
+            total_size: bounded.total_size_bytes,
+        })
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
+        self.check_request(&req.root_handle, req.lease_epoch)?;
+        let page = self
+            .confined_root
+            .list_dir_page_bounded(req.relative_path.as_str(), req.max_entries as usize)
+            .map_err(ConfinedListReadBroker::map_err)?;
+        Ok(HostFsListResponse {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|entry| HostFsDirEntry {
+                    name: entry.name,
+                    is_dir: entry.kind == EntryKind::Directory,
+                    byte_size: entry.size_bytes.unwrap_or(0),
+                })
+                .collect(),
+            truncated: page.truncated,
+        })
+    }
+
+    async fn fs_stat(&self, req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        self.check_request(&req.root_handle, req.lease_epoch)?;
+        match self.confined_root.stat_entry(req.relative_path.as_str()) {
+            Ok(info) => Ok(HostFsStatResponse {
+                exists: true,
+                kind: Some(Self::map_kind(info.kind)),
+                byte_size: info.size_bytes.unwrap_or(0),
+                readonly: false,
+                modified_unix_ms: Some(1_735_787_040_000),
+            }),
+            Err(FsSafeError::NotFound { .. }) => Ok(HostFsStatResponse {
+                exists: false,
+                kind: None,
+                byte_size: 0,
+                readonly: false,
+                modified_unix_ms: None,
+            }),
+            Err(err) => Err(ConfinedListReadBroker::map_err(err)),
+        }
+    }
+
+    async fn fs_glob(&self, req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        self.check_request(&req.root_handle, req.lease_epoch)?;
+        let report = self
+            .confined_root
+            .walk_confined(&WalkConfig {
+                max_depth: DEFAULT_WALK_MAX_DEPTH,
+                max_entries: 10_000,
+                follow_symlinks: false,
+                include_hidden: req.include_hidden,
+                exclude_patterns: Vec::new(),
+                respect_gitignore_names: true,
+            })
+            .map_err(ConfinedListReadBroker::map_err)?;
+
+        let anchor = req.relative_path.as_str();
+        let max_results = req.max_results as usize;
+        let mut entries = Vec::new();
+        let mut truncated = report.truncated;
+        for walk_entry in report.entries {
+            let relative_to_anchor = if anchor.is_empty() {
+                walk_entry.rel_path.as_str()
+            } else {
+                let Some(rest) = walk_entry
+                    .rel_path
+                    .strip_prefix(anchor)
+                    .and_then(|tail| tail.strip_prefix('/'))
+                else {
+                    continue;
+                };
+                rest
+            };
+            if !glob_match(&req.pattern, relative_to_anchor) {
+                continue;
+            }
+            if entries.len() >= max_results {
+                truncated = true;
+                break;
+            }
+            let Ok(validated_path) = RelativeResourcePath::parse(&walk_entry.rel_path) else {
+                continue;
+            };
+            entries.push(HostFsGlobEntry {
+                relative_path: validated_path,
+                kind: Self::map_kind(walk_entry.file_type),
+                byte_size: walk_entry.byte_len,
+            });
+        }
+        Ok(HostFsGlobResponse { entries, truncated })
+    }
+}
+
+#[tokio::test]
+async fn workspace_tree_broker_glob_validates_non_root_scope_targets_fail_closed() {
+    let workspace = TempWorkspace::new("glob-scope-validation");
+    let outside = TempWorkspace::new("glob-scope-outside");
+
+    fs::create_dir_all(workspace.path().join("src")).unwrap();
+    fs::create_dir_all(workspace.path().join("empty_dir")).unwrap();
+    fs::write(workspace.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::create_dir_all(outside.path().join("nested")).unwrap();
+    fs::write(outside.path().join("nested/secret.txt"), "TOP_SECRET").unwrap();
+
+    if !is_wine() {
+        let escape_dir = workspace.path().join("escape_dir");
+        link_dir(outside.path(), &escape_dir);
+    }
+
+    let safe_dir = Arc::new(SafeDir::open(workspace.path()).unwrap());
+    let glob_broker = Arc::new(ConfinedGlobListBroker::new(
+        "workspace",
+        7,
+        workspace.path(),
+    ));
+    let broker_tool = WorkspaceTreeTool::new();
+    let fallback_tool = WorkspaceTreeTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+
+    // Non-root symlink targets and ancestors must fail closed with CapabilityDenied at default depth.
+    if !is_wine() {
+        for symlink_target in ["escape_dir", "escape_dir/nested"] {
+            let req = BrokeredWorkspaceTreeRequest {
+                root_handle: ResourceHandleId::new("workspace").unwrap(),
+                relative_path: RelativeResourcePath::parse(symlink_target).unwrap(),
+                lease_epoch: LeaseEpoch::new(7),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            };
+            let via_broker_err = build_workspace_tree_via_broker(
+                &make_ctx(glob_broker.clone()),
+                &req,
+                &WorkspaceTreeConfig::default(),
+            )
+            .await
+            .expect_err("build_workspace_tree_via_broker must refuse symlink target");
+            assert!(
+                matches!(via_broker_err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for `{symlink_target}`, got {via_broker_err:?}"
+            );
+
+            for tool in [&broker_tool, &fallback_tool] {
+                let err = tool
+                    .execute(
+                        make_invocation(serde_json::json!({ "path": symlink_target }), 7),
+                        make_ctx(glob_broker.clone()),
+                    )
+                    .await
+                    .expect_err("brokered tree tool must refuse symlink target");
+                assert!(
+                    matches!(err, SdkError::CapabilityDenied(_)),
+                    "expected CapabilityDenied for `{symlink_target}`, got {err:?}"
+                );
+            }
+        }
+    }
+
+    // Regular file scope targets must fail closed with InvalidArgument across all glob paths.
+    let file_req = BrokeredWorkspaceTreeRequest {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        relative_path: RelativeResourcePath::parse("src/lib.rs").unwrap(),
+        lease_epoch: LeaseEpoch::new(7),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let file_via_broker = build_workspace_tree_via_broker(
+        &make_ctx(glob_broker.clone()),
+        &file_req,
+        &WorkspaceTreeConfig::default(),
+    )
+    .await
+    .expect_err("file target must fail closed");
+    assert!(matches!(file_via_broker, SdkError::InvalidArgument(_)));
+
+    for tool in [&broker_tool, &fallback_tool] {
+        let err = tool
+            .execute(
+                make_invocation(serde_json::json!({ "path": "src/lib.rs" }), 7),
+                make_ctx(glob_broker.clone()),
+            )
+            .await
+            .expect_err("file target must fail closed");
+        assert!(matches!(err, SdkError::InvalidArgument(_)));
+    }
+
+    // Nonexistent scope targets must fail closed with NotFound across all glob paths.
+    let missing_req = BrokeredWorkspaceTreeRequest {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        relative_path: RelativeResourcePath::parse("missing/dir").unwrap(),
+        lease_epoch: LeaseEpoch::new(7),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let missing_via_broker = build_workspace_tree_via_broker(
+        &make_ctx(glob_broker.clone()),
+        &missing_req,
+        &WorkspaceTreeConfig::default(),
+    )
+    .await
+    .expect_err("missing target must fail closed");
+    assert!(matches!(missing_via_broker, SdkError::NotFound(_)));
+
+    for tool in [&broker_tool, &fallback_tool] {
+        let err = tool
+            .execute(
+                make_invocation(serde_json::json!({ "path": "missing/dir" }), 7),
+                make_ctx(glob_broker.clone()),
+            )
+            .await
+            .expect_err("missing target must fail closed");
+        assert!(matches!(err, SdkError::NotFound(_)));
+    }
+
+    // Valid non-root directories (both populated and empty) succeed across all glob paths.
+    for (dir_path, expected_file) in [("src", Some("lib.rs")), ("empty_dir", None)] {
+        let valid_req = BrokeredWorkspaceTreeRequest {
+            root_handle: ResourceHandleId::new("workspace").unwrap(),
+            relative_path: RelativeResourcePath::parse(dir_path).unwrap(),
+            lease_epoch: LeaseEpoch::new(7),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+        let tree = build_workspace_tree_via_broker(
+            &make_ctx(glob_broker.clone()),
+            &valid_req,
+            &WorkspaceTreeConfig::default(),
+        )
+        .await
+        .expect("valid scoped directory must succeed");
+        match expected_file {
+            Some(file) => assert!(tree.rendered.contains(file)),
+            None => assert_eq!(tree.total_entries, 0),
+        }
+
+        for tool in [&broker_tool, &fallback_tool] {
+            let out = tool
+                .execute(
+                    make_invocation(serde_json::json!({ "path": dir_path }), 7),
+                    make_ctx(glob_broker.clone()),
+                )
+                .await
+                .expect("valid scoped directory must succeed");
+            match expected_file {
+                Some(file) => assert!(text_of(&out).contains(file)),
+                None => assert_eq!(out.details_json["total_entries"], 0),
+            }
+        }
+    }
+
+    // Denied `fs_glob` and rejected `respect_gitignore: false` must never invoke `fs_list`.
+    let denying_broker = Arc::new(PolicyDenyingGlobBroker::new("workspace", 7));
+    for tool in [&broker_tool, &fallback_tool] {
+        for args in [
+            serde_json::json!({ "path": "src" }),
+            serde_json::json!({ "path": "src", "respect_gitignore": false }),
+        ] {
+            let err = tool
+                .execute(make_invocation(args, 7), make_ctx(denying_broker.clone()))
+                .await
+                .expect_err("denied fs_glob must propagate without calling fs_list");
+            assert!(matches!(err, SdkError::CapabilityDenied(_)));
+        }
+    }
+    assert_eq!(denying_broker.fs_list_calls.load(Ordering::Relaxed), 0);
+
+    let list_calls_before = glob_broker.list_calls.load(Ordering::Relaxed);
+    let gitignore_err = broker_tool
+        .execute(
+            make_invocation(
+                serde_json::json!({ "path": "src", "respect_gitignore": false }),
+                7,
+            ),
+            make_ctx(glob_broker.clone()),
+        )
+        .await
+        .expect_err("respect_gitignore: false on fs_glob broker must fail closed");
+    assert!(matches!(gitignore_err, SdkError::InvalidArgument(_)));
+    assert_eq!(
+        glob_broker.list_calls.load(Ordering::Relaxed),
+        list_calls_before,
+        "rejected respect_gitignore: false must not issue fs_list"
+    );
+}
+
+#[tokio::test]
+async fn workspace_tree_broker_glob_traverses_hidden_scoped_subpath_and_hides_nested_dotfiles() {
+    let workspace = TempWorkspace::new("glob-hidden-scope");
+    fs::create_dir_all(workspace.path().join(".github/workflows/.hidden_dir")).unwrap();
+    fs::create_dir_all(workspace.path().join(".github/workflows/target")).unwrap();
+    fs::create_dir_all(workspace.path().join("src")).unwrap();
+    fs::write(workspace.path().join(".github/README.md"), "# CI\n").unwrap();
+    fs::write(
+        workspace.path().join(".github/workflows/ci.yml"),
+        "name: CI\n",
+    )
+    .unwrap();
+    fs::write(workspace.path().join(".github/workflows/.secret"), "nope").unwrap();
+    fs::write(
+        workspace
+            .path()
+            .join(".github/workflows/.hidden_dir/nope.txt"),
+        "nope",
+    )
+    .unwrap();
+    fs::write(workspace.path().join(".github/workflows/target/bin"), "bin").unwrap();
+    fs::write(workspace.path().join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
+
+    let safe_dir = Arc::new(SafeDir::open(workspace.path()).unwrap());
+    let confined_broker = Arc::new(ConfinedGlobListBroker::new(
+        "workspace",
+        8,
+        workspace.path(),
+    ));
+    let mut mock_broker = MockGlobStatBroker::new("workspace", 8);
+    mock_broker.add_dir(".github", Some(1_735_787_040_000));
+    mock_broker.add_file(".github/README.md", 5, Some(1_735_787_040_000));
+    mock_broker.add_dir(".github/workflows", Some(1_735_787_040_000));
+    mock_broker.add_file(".github/workflows/ci.yml", 9, Some(1_735_787_040_000));
+    mock_broker.add_file(".github/workflows/.secret", 4, Some(1_735_787_040_000));
+    mock_broker.add_file(
+        ".github/workflows/.hidden_dir/nope.txt",
+        4,
+        Some(1_735_787_040_000),
+    );
+    mock_broker.add_dir(".github/workflows/target", Some(1_735_787_040_000));
+    mock_broker.add_file(".github/workflows/target/bin", 3, Some(1_735_787_040_000));
+    mock_broker.add_file("src/lib.rs", 16, Some(1_735_787_040_000));
+    let mock_broker = Arc::new(mock_broker);
+
+    let broker_tool = WorkspaceTreeTool::new();
+    let fallback_tool = WorkspaceTreeTool::new().with_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+
+    let proxies: Vec<Arc<dyn HostCapProxy>> = vec![confined_broker.clone(), mock_broker];
+    for proxy in proxies {
+        // Default depth (`max_depth = 3`, `include_hidden = false`) on `.github` returns
+        // non-hidden descendants while keeping nested dotfiles and default-ignored dirs hidden.
+        let req = BrokeredWorkspaceTreeRequest {
+            root_handle: ResourceHandleId::new("workspace").unwrap(),
+            relative_path: RelativeResourcePath::parse(".github").unwrap(),
+            lease_epoch: LeaseEpoch::new(8),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+        let via_broker = build_workspace_tree_via_broker(
+            &make_ctx(proxy.clone()),
+            &req,
+            &WorkspaceTreeConfig::default(),
+        )
+        .await
+        .expect("brokered glob tree on hidden subpath must succeed");
+        assert!(via_broker.rendered.contains("README.md"));
+        assert!(via_broker.rendered.contains("workflows/"));
+        assert!(via_broker.rendered.contains("ci.yml"));
+        assert!(!via_broker.rendered.contains(".secret"));
+        assert!(!via_broker.rendered.contains(".hidden_dir"));
+        assert!(!via_broker.rendered.contains("nope.txt"));
+        assert!(!via_broker.rendered.contains("target/"));
+        assert!(!via_broker.rendered.contains("lib.rs"));
+
+        for tool in [&broker_tool, &fallback_tool] {
+            let out = tool
+                .execute(
+                    make_invocation(serde_json::json!({ "path": ".github" }), 8),
+                    make_ctx(proxy.clone()),
+                )
+                .await
+                .expect("tool glob tree on `.github` must succeed");
+            let text = text_of(&out);
+            assert!(text.contains("README.md"));
+            assert!(text.contains("workflows/"));
+            assert!(text.contains("ci.yml"));
+            assert!(!text.contains(".secret"));
+            assert!(!text.contains(".hidden_dir"));
+            assert!(!text.contains("target/"));
+
+            let nested_out = tool
+                .execute(
+                    make_invocation(serde_json::json!({ "path": ".github/workflows" }), 8),
+                    make_ctx(proxy.clone()),
+                )
+                .await
+                .expect("tool glob tree on `.github/workflows` must succeed");
+            let nested_text = text_of(&nested_out);
+            assert!(nested_text.contains("ci.yml"));
+            assert!(!nested_text.contains(".secret"));
+            assert!(!nested_text.contains(".hidden_dir"));
+
+            // With `include_hidden: true`, nested dotfiles beneath `.github` become visible.
+            let with_hidden = tool
+                .execute(
+                    make_invocation(
+                        serde_json::json!({ "path": ".github", "include_hidden": true }),
+                        8,
+                    ),
+                    make_ctx(proxy.clone()),
+                )
+                .await
+                .expect("tool glob tree on `.github` with include_hidden must succeed");
+            let hidden_text = text_of(&with_hidden);
+            assert!(hidden_text.contains(".secret"));
+            assert!(hidden_text.contains(".hidden_dir/"));
+
+            // Root traversal with `include_hidden: false` still excludes `.github`.
+            let root_out = tool
+                .execute(
+                    make_invocation(serde_json::json!({}), 8),
+                    make_ctx(proxy.clone()),
+                )
+                .await
+                .expect("root glob tree must succeed");
+            assert!(text_of(&root_out).contains("lib.rs"));
+            assert!(!text_of(&root_out).contains(".github"));
+        }
+    }
+
+    // Matches `SafeDir` and shallow `max_depth: 1` brokered listing on `.github`.
+    let safe_github = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse(".github").unwrap(),
+        &WorkspaceTreeConfig::default(),
+    )
+    .unwrap();
+    let shallow_github = broker_tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": ".github", "max_depth": 1 }), 8),
+            make_ctx(confined_broker),
+        )
+        .await
+        .unwrap();
+    assert!(safe_github.rendered.contains("workflows/"));
+    assert!(safe_github.rendered.contains("ci.yml"));
+    assert!(text_of(&shallow_github).contains("README.md"));
+    assert!(text_of(&shallow_github).contains("workflows/"));
+}
+
+#[tokio::test]
+async fn workspace_tree_exclude_patterns_preserve_dir_only_and_reject_bare_slash_consistently() {
+    let workspace = TempWorkspace::new("exclude-parity");
+
+    // Populate identical layouts at workspace root and beneath `pkg/` so every mode sees both
+    // regular files and directories matching dir-only, anchored, and nested exclude patterns.
+    for prefix in ["", "pkg/"] {
+        fs::create_dir_all(workspace.path().join(format!("{prefix}sub/foo"))).unwrap();
+        fs::create_dir_all(workspace.path().join(format!("{prefix}bar"))).unwrap();
+        fs::create_dir_all(workspace.path().join(format!("{prefix}sub/bar"))).unwrap();
+        fs::create_dir_all(workspace.path().join(format!("{prefix}sub/qux"))).unwrap();
+        fs::create_dir_all(workspace.path().join(format!("{prefix}other/sub/qux"))).unwrap();
+
+        fs::write(workspace.path().join(format!("{prefix}keep.rs")), "keep").unwrap();
+        fs::write(workspace.path().join(format!("{prefix}foo")), "regular foo").unwrap();
+        fs::write(
+            workspace.path().join(format!("{prefix}sub/foo/inside.rs")),
+            "excluded dir child",
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join(format!("{prefix}bar/root_bar.rs")),
+            "excluded anchored dir child",
+        )
+        .unwrap();
+        fs::write(
+            workspace
+                .path()
+                .join(format!("{prefix}sub/bar/nested_bar.rs")),
+            "kept nested dir child",
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join(format!("{prefix}sub/baz")),
+            "regular nested file",
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join(format!("{prefix}sub/qux/skip.rs")),
+            "excluded nested dir child",
+        )
+        .unwrap();
+        fs::write(
+            workspace
+                .path()
+                .join(format!("{prefix}other/sub/qux/kept_other.rs")),
+            "kept other nested dir child",
+        )
+        .unwrap();
+    }
+
+    // Dedicated directories for `max_depth: 0` probe parity with `exclude: ["foo/"]`.
+    fs::create_dir_all(workspace.path().join("probe_only_file")).unwrap();
+    fs::write(workspace.path().join("probe_only_file/foo"), "file").unwrap();
+    fs::create_dir_all(workspace.path().join("probe_only_dir/foo")).unwrap();
+    fs::write(
+        workspace.path().join("probe_only_dir/foo/child.rs"),
+        "child",
+    )
+    .unwrap();
+
+    let safe_dir = Arc::new(SafeDir::open(workspace.path()).unwrap());
+    let direct_tool = WorkspaceTreeTool::new().with_direct_confined_root(
+        ResourceHandleId::new("workspace").unwrap(),
+        Arc::clone(&safe_dir),
+    );
+    let broker_tool = WorkspaceTreeTool::new();
+    let glob_broker = Arc::new(ConfinedGlobListBroker::new(
+        "workspace",
+        9,
+        workspace.path(),
+    ));
+    let list_broker = Arc::new(ConfinedListReadBroker::new(
+        "workspace",
+        9,
+        workspace.path(),
+    ));
+    let minimal_auth = Arc::new(MinimalListOnlyBroker::new("workspace", 9, 1, 1));
+
+    let excludes = vec![
+        "foo/".to_owned(),
+        "/bar/".to_owned(),
+        "sub/baz/".to_owned(),
+        "sub/qux/".to_owned(),
+    ];
+    let tree_cfg = WorkspaceTreeConfig::default()
+        .with_max_depth(4)
+        .with_exclude_patterns(excludes.clone());
+
+    let collect_paths = |node: &oms_tool_files::WorkspaceTreeNode| -> Vec<String> {
+        fn visit(cur: &oms_tool_files::WorkspaceTreeNode, out: &mut Vec<String>) {
+            for child in &cur.children {
+                out.push(child.relative_path.clone());
+                visit(child, out);
+            }
+        }
+        let mut out = Vec::new();
+        visit(node, &mut out);
+        out
+    };
+
+    let assert_dir_only_paths = |label: &str, paths: &[String]| {
+        let has = |expected: &str| paths.iter().any(|path| path == expected);
+        assert!(has("keep.rs"), "{label}: missing keep.rs in {paths:?}");
+        assert!(
+            has("foo"),
+            "{label}: regular file `foo` must be kept for `foo/` in {paths:?}"
+        );
+        assert!(
+            !has("sub/foo"),
+            "{label}: directory `sub/foo` must be excluded in {paths:?}"
+        );
+        assert!(
+            !has("sub/foo/inside.rs"),
+            "{label}: child inside excluded `sub/foo/` must be excluded in {paths:?}"
+        );
+        assert!(
+            !has("bar"),
+            "{label}: anchored `/bar/` directory must be excluded in {paths:?}"
+        );
+        assert!(
+            !has("bar/root_bar.rs"),
+            "{label}: anchored `/bar/` child must be excluded in {paths:?}"
+        );
+        assert!(
+            has("sub/bar/nested_bar.rs"),
+            "{label}: nested `sub/bar/nested_bar.rs` must survive anchored `/bar/` in {paths:?}"
+        );
+        assert!(
+            has("sub/baz"),
+            "{label}: regular file `sub/baz` must survive dir-only `sub/baz/` in {paths:?}"
+        );
+        assert!(
+            !has("sub/qux"),
+            "{label}: `sub/qux/` directory must be excluded in {paths:?}"
+        );
+        assert!(
+            !has("sub/qux/skip.rs"),
+            "{label}: `sub/qux/` child must be excluded in {paths:?}"
+        );
+        assert!(
+            has("other/sub/qux/kept_other.rs"),
+            "{label}: `other/sub/qux/kept_other.rs` must survive `sub/qux/` in {paths:?}"
+        );
+    };
+
+    let details_paths = |out: &oms_contracts::ToolOutput| -> Vec<String> {
+        out.details_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Root and scoped `SafeDir` direct builders.
+    let root_safe = build_workspace_tree(&safe_dir, &tree_cfg).unwrap();
+    assert_dir_only_paths("root SafeDir", &collect_paths(&root_safe.root));
+
+    let scoped_safe = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse("pkg").unwrap(),
+        &tree_cfg,
+    )
+    .unwrap();
+    assert_dir_only_paths("scoped SafeDir", &collect_paths(&scoped_safe.root));
+
+    // Direct `WorkspaceTreeTool`, brokered `fs_glob`, and brokered `fs_list` at root and `pkg`.
+    for path_opt in [None, Some("pkg")] {
+        let mut args = serde_json::json!({
+            "max_depth": 4,
+            "exclude": excludes,
+        });
+        if let Some(scope_path) = path_opt {
+            args["path"] = serde_json::json!(scope_path);
+        }
+
+        let direct_out = direct_tool
+            .execute(
+                make_invocation(args.clone(), 9),
+                make_ctx(minimal_auth.clone()),
+            )
+            .await
+            .unwrap();
+        assert_dir_only_paths("direct tool", &details_paths(&direct_out));
+
+        let glob_out = broker_tool
+            .execute(
+                make_invocation(args.clone(), 9),
+                make_ctx(glob_broker.clone()),
+            )
+            .await
+            .unwrap();
+        assert_dir_only_paths("broker fs_glob", &details_paths(&glob_out));
+
+        let list_out = broker_tool
+            .execute(make_invocation(args, 9), make_ctx(list_broker.clone()))
+            .await
+            .unwrap();
+        assert_dir_only_paths("broker fs_list", &details_paths(&list_out));
+    }
+
+    // File-only glob broker (emitting descendants without explicit directory entries) also
+    // excludes descendants beneath `foo/` while keeping regular file `foo`.
+    let mut file_only_glob = MockGlobStatBroker::new("workspace", 9);
+    file_only_glob.add_file("foo", 11, Some(1_735_787_040_000));
+    file_only_glob.add_file("sub/foo/inside.rs", 18, Some(1_735_787_040_000));
+    file_only_glob.add_file("keep.rs", 4, Some(1_735_787_040_000));
+    let file_only_out = broker_tool
+        .execute(
+            make_invocation(serde_json::json!({ "exclude": ["foo/"] }), 9),
+            make_ctx(Arc::new(file_only_glob)),
+        )
+        .await
+        .unwrap();
+    let file_only_paths = details_paths(&file_only_out);
+    assert!(file_only_paths.iter().any(|path| path == "foo"));
+    assert!(file_only_paths.iter().any(|path| path == "keep.rs"));
+    assert!(!file_only_paths.iter().any(|path| path == "sub/foo"));
+    assert!(
+        !file_only_paths
+            .iter()
+            .any(|path| path == "sub/foo/inside.rs")
+    );
+
+    // `max_depth: 0` probes honor dir-only `foo/` consistently across SafeDir and brokered modes.
+    let probe_cfg = WorkspaceTreeConfig::default()
+        .with_max_depth(0)
+        .with_exclude_patterns(vec!["foo/".to_owned()]);
+    let file_probe_safe = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse("probe_only_file").unwrap(),
+        &probe_cfg,
+    )
+    .unwrap();
+    assert!(file_probe_safe.truncated);
+    assert!(
+        file_probe_safe
+            .truncation_reasons
+            .contains(&TreeTruncationReason::MaxDepth)
+    );
+
+    let dir_probe_safe = build_workspace_tree_scoped(
+        &safe_dir,
+        &RelativeResourcePath::parse("probe_only_dir").unwrap(),
+        &probe_cfg,
+    )
+    .unwrap();
+    assert!(!dir_probe_safe.truncated);
+
+    let file_probe_broker = broker_tool
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "path": "probe_only_file",
+                    "max_depth": 0,
+                    "exclude": ["foo/"]
+                }),
+                9,
+            ),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file_probe_broker.details_json["truncated"], true);
+
+    let dir_probe_broker = broker_tool
+        .execute(
+            make_invocation(
+                serde_json::json!({
+                    "path": "probe_only_dir",
+                    "max_depth": 0,
+                    "exclude": ["foo/"]
+                }),
+                9,
+            ),
+            make_ctx(list_broker.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dir_probe_broker.details_json["truncated"], false);
+
+    // Bare slash and slash-only exclusions fail closed consistently with InvalidArgument in
+    // root SafeDir, scoped SafeDir, direct tool, brokered glob, brokered list, and capabilities.
+    for bad_pat in ["/", "//", "./", "!/", ".//"] {
+        let bad_cfg =
+            WorkspaceTreeConfig::default().with_exclude_patterns(vec![bad_pat.to_owned()]);
+        assert!(
+            matches!(
+                build_workspace_tree(&safe_dir, &bad_cfg),
+                Err(SdkError::InvalidArgument(_))
+            ),
+            "root SafeDir must reject `{bad_pat}`"
+        );
+        assert!(
+            matches!(
+                build_workspace_tree_scoped(
+                    &safe_dir,
+                    &RelativeResourcePath::parse("pkg").unwrap(),
+                    &bad_cfg,
+                ),
+                Err(SdkError::InvalidArgument(_))
+            ),
+            "scoped SafeDir must reject `{bad_pat}`"
+        );
+
+        for args in [
+            serde_json::json!({ "exclude": [bad_pat] }),
+            serde_json::json!({ "path": "pkg", "exclude": [bad_pat] }),
+        ] {
+            assert!(
+                matches!(
+                    broker_tool.invocation_capabilities(&args),
+                    Err(SdkError::InvalidArgument(_))
+                ),
+                "invocation_capabilities must reject `{bad_pat}`"
+            );
+            assert!(
+                matches!(
+                    direct_tool
+                        .execute(
+                            make_invocation(args.clone(), 9),
+                            make_ctx(minimal_auth.clone())
+                        )
+                        .await,
+                    Err(SdkError::InvalidArgument(_))
+                ),
+                "direct tool must reject `{bad_pat}`"
+            );
+            assert!(
+                matches!(
+                    broker_tool
+                        .execute(
+                            make_invocation(args.clone(), 9),
+                            make_ctx(glob_broker.clone())
+                        )
+                        .await,
+                    Err(SdkError::InvalidArgument(_))
+                ),
+                "broker glob tool must reject `{bad_pat}`"
+            );
+            assert!(
+                matches!(
+                    broker_tool
+                        .execute(make_invocation(args, 9), make_ctx(list_broker.clone()))
+                        .await,
+                    Err(SdkError::InvalidArgument(_))
+                ),
+                "broker list tool must reject `{bad_pat}`"
+            );
+        }
+    }
 }
