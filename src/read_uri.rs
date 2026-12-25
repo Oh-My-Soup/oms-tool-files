@@ -245,7 +245,6 @@ pub(crate) async fn find_suffix_match_candidates(
         reader.granted_capabilities,
         reader.root_handle,
         &RelativeResourcePath::root(),
-        true,
     ) {
         return Ok(Vec::new());
     }

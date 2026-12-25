@@ -13,8 +13,7 @@ use oms_contracts::{
 };
 use oms_sdk::{
     EpochSnapshot, HostFsEntryKind, HostFsGlobRequest, HostFsStatRequest, SdkError, Tool,
-    ToolExecutionContext,
-    fs_grant::{authorize_fs_glob, authorize_fs_stat},
+    ToolExecutionContext, fs_grant::authorize_fs_glob,
 };
 use serde::{Deserialize, Serialize};
 
@@ -283,7 +282,6 @@ impl Tool for GlobTool {
             &invocation.granted_capabilities,
             &root_handle,
             &relative_path,
-            true,
         ) {
             return Err(SdkError::CapabilityDenied(format!(
                 "glob under `{}` on root `{root_handle}` denied by granted capabilities",
@@ -328,7 +326,6 @@ impl Tool for GlobTool {
         let mut outcome = run_broker_glob_postprocess(
             resp,
             &ctx,
-            &invocation.granted_capabilities,
             &root_handle,
             &relative_path,
             &filter_set,
@@ -482,7 +479,6 @@ fn format_glob_text(
 async fn run_broker_glob_postprocess(
     resp: oms_sdk::HostFsGlobResponse,
     ctx: &ToolExecutionContext,
-    granted_capabilities: &[CapabilitySpec],
     root_handle: &ResourceHandleId,
     scope_dir: &RelativeResourcePath,
     filter_set: &GlobFilterSet,
@@ -523,11 +519,6 @@ async fn run_broker_glob_postprocess(
             return Err(SdkError::Cancelled(
                 "glob cancelled during mtime stat enrichment".into(),
             ));
-        }
-
-        // A grant can allow the listing of a file but not its metadata.
-        if !authorize_fs_stat(granted_capabilities, root_handle, &entry.relative_path) {
-            continue;
         }
 
         match ctx
