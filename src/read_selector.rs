@@ -32,9 +32,9 @@ impl LineRange {
 pub enum ParsedReadSelector {
     /// No inline selector was present (read whole file / default view).
     WholeFile,
-    /// `:raw` — return verbatim raw text without hashline or notebook formatting.
+    /// `:raw`: return verbatim raw text without hashline or notebook formatting.
     Raw,
-    /// `:conflicts` — scan and display unresolved git merge conflict blocks.
+    /// `:conflicts`: scan and display unresolved git merge conflict blocks.
     Conflicts,
     /// Explicit sorted, merged 1-based line ranges, optionally combined with `:raw`.
     Lines { ranges: Vec<LineRange>, raw: bool },

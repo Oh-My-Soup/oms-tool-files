@@ -1,4 +1,4 @@
-//! `oms-tool-files` — Confined brokered read-only workspace filesystem tools (`read_file`,
+//! `oms-tool-files`: Confined brokered read-only workspace filesystem tools (`read_file`,
 //! `list_dir`, `grep`, `glob`, `tree`) for OMS v2 (RFC-0001 v5).
 //!
 //! # Security Architecture
