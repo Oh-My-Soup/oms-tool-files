@@ -684,3 +684,27 @@ async fn tags_and_lines_are_those_of_the_edit_tool() {
         assert_eq!(output.details_json["file_hash"], tag);
     }
 }
+
+#[test]
+fn strip_hashline_prefixes_preserves_timestamps_and_strips_verified_tags() {
+    let schedule = "09:00|Standup\n10:30|Review\n14:15|Retro\n";
+    let untouched = strip_hashline_prefixes(schedule);
+    assert!(!untouched.stripped);
+    assert_eq!(untouched.text, schedule);
+
+    // 4-hex prefix whose tag does NOT match the line body must also be preserved.
+    let bogus_tag = "1:0000|fn main() {}\n2:ffff|println!(\"hi\");\n";
+    let untouched_bogus = strip_hashline_prefixes(bogus_tag);
+    assert!(!untouched_bogus.stripped);
+    assert_eq!(untouched_bogus.text, bogus_tag);
+
+    // Genuine `format_hashline_line` output IS stripped back to exact original lines.
+    let genuine = format!(
+        "{}\n{}\n",
+        format_hashline_line(1, "fn main() {}"),
+        format_hashline_line(2, "println!(\"hi\");")
+    );
+    let cleaned = strip_hashline_prefixes(&genuine);
+    assert!(cleaned.stripped);
+    assert_eq!(cleaned.text, "fn main() {}\nprintln!(\"hi\");\n");
+}

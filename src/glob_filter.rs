@@ -1,5 +1,4 @@
-//! Shared glob inclusion/exclusion pattern parsing, validation, and broker-authorized
-//! confined-walk scoping for `glob` and `grep`.
+//! Shared glob inclusion/exclusion pattern parsing and validation for `glob` and `grep`.
 
 use std::collections::BTreeSet;
 
@@ -29,7 +28,6 @@ const MAX_GLOB_NFA_STATES: usize = 8_192;
 /// Maximum top-level directory entries inspected when building sibling exclusions for a
 /// scoped confined subdirectory walk.
 const MAX_TOP_LEVEL_SIBLING_EXCLUSIONS: usize = 4096;
-
 /// Parsed positive include globs and negative `!glob` exclusions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobFilterSet {
@@ -102,23 +100,8 @@ impl GlobFilterSet {
     /// prefixes are stripped. When zero or multiple include patterns are present, returns `"**/*"`
     /// so local post-filtering applies all includes accurately.
     pub(crate) fn broker_glob_pattern(&self) -> String {
-        let Some(raw) = self.single_include() else {
-            return "**/*".to_owned();
-        };
-        let normalized = normalize_glob_pattern_str(raw);
-        if normalized.is_empty() {
-            return "**/*".to_owned();
-        }
-        if !normalized.contains('/') && normalized != "**" {
-            let expanded = format!("**/{normalized}");
-            if expanded.len() <= MAX_GLOB_PATTERN_BYTES {
-                expanded
-            } else {
-                "**/*".to_owned()
-            }
-        } else {
-            normalized.to_owned()
-        }
+        self.broker_grep_path_glob()
+            .unwrap_or_else(|| "**/*".to_owned())
     }
 
     /// Build a normalized single-pattern filter suitable for
@@ -134,6 +117,11 @@ impl GlobFilterSet {
         } else {
             Some(normalized.to_owned())
         }
+    }
+
+    /// Returns `true` when any exclusion patterns (`!glob` / `exclude`) are configured.
+    pub(crate) const fn has_exclusions(&self) -> bool {
+        !self.excludes.is_empty()
     }
 
     /// Returns `true` when `rel_path` (treated as a non-directory entry) matches at least one
@@ -872,7 +860,6 @@ async fn authorize_dir_batch(
     }
     Ok(())
 }
-
 /// Strip `scope_dir` prefix from `entry_rel_path`, returning the path relative to `scope_dir`.
 pub(crate) fn strip_scope_prefix<'path>(
     scope_dir: &RelativeResourcePath,

@@ -855,6 +855,7 @@ mod tests {
             Ok(HostFsGlobResponse {
                 entries: Vec::new(),
                 truncated: false,
+                skipped_entries: 0,
             })
         }
     }

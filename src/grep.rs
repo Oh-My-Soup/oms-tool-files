@@ -1,10 +1,11 @@
-//! The brokered `grep` tool: pure-Rust regex content search over [`oms_sdk::HostCapProxy::fs_grep`]
-//! with optional confined local fallback via [`oms_platform_fs_safe::walk_confined`].
+//! The strictly brokered `grep` tool: pure-Rust regex content search over
+//! [`oms_sdk::HostCapProxy::fs_grep`] (`CS-19`).
 //!
 //! Supports `pattern`, `path` (with optional inline line-range selectors), `glob` / `!glob`
-//! exclusions, `.gitignore` with zero-hit fallback hint, `context_lines`, per-file match cap,
+//! exclusions, `.gitignore` with zero-hit notes, `context_lines`, per-file match cap,
 //! `offset`/`limit` pagination, hashline output formatting (`N:xxxx|...`), and an optional
-//! read-provenance recorder callback so downstream edit tools know which lines were observed.
+//! read-provenance recorder callback so downstream edit tools know which complete lines were
+//! observed.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,17 +19,18 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_platform_fs_safe::SafeDir;
-use oms_sdk::{HostFsGrepRequest, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{
+    EpochSnapshot, HostFsGrepRequest, SdkError, Tool, ToolExecutionContext,
+    fs_grant::authorize_fs_grep,
+};
 use serde::Deserialize;
 
 use crate::{
-    DEFAULT_ROOT_HANDLE, MAX_HASHLINE_FILE_BYTES, ReadFileObserver, extract_fencing_epochs,
+    DEFAULT_ROOT_HANDLE, ReadFileObserver,
     glob_filter::GlobFilterSet,
     grep_scan::{
         RawMatch, compile_grep_regex, fetch_full_utf8_via_broker, format_grep_row,
-        is_fs_grep_unsupported, parse_grep_path_target, process_broker_grep_response,
-        run_local_confined_grep, truncate_grep_line,
+        parse_grep_path_target, process_broker_grep_response, truncate_grep_line,
     },
     hashline::{compute_hashline_tag, format_hashline_header},
     read_selector::is_line_in_ranges,
@@ -53,8 +55,9 @@ pub const MAX_PER_FILE_MATCH_CAP: u32 = 200;
 /// Maximum context lines before and after each match (`CS-37`).
 pub const MAX_GREP_CONTEXT_LINES: u32 = 20;
 
-/// Maximum file size scanned by `grep` per regular file (4 MiB, `CS-37`).
-pub const MAX_GREP_FILE_BYTES: usize = MAX_HASHLINE_FILE_BYTES;
+/// Maximum file size scanned by `grep` per regular file (1 MiB, matching the broker ceiling,
+/// `CS-37`).
+pub const MAX_GREP_FILE_BYTES: usize = 1024 * 1024;
 
 /// Maximum UTF-8 bytes stored or rendered for any single grep match or context line (`CS-37`).
 pub const MAX_GREP_LINE_BYTES: usize = 2_048;
@@ -74,7 +77,7 @@ const BROKER_GREP_FETCH_CAP: u32 = 2000;
 const MATCH_JSON_OVERHEAD_BYTES: usize = 80;
 
 /// Provenance record emitted by [`GrepTool`] for each file rendered in a search response so
-/// subsequent edit tools know which lines and content snapshot were already seen.
+/// subsequent edit tools know which complete lines and content snapshot were already seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepProvenanceRecord {
     /// Root handle under which the file was searched.
@@ -85,7 +88,8 @@ pub struct GrepProvenanceRecord {
     pub file_text: Option<String>,
     /// Whole-file 4-hex XXH32 content tag when `file_text` was loaded.
     pub file_hash: Option<String>,
-    /// Sorted, deduplicated 1-based line numbers shown to the model (matches and context lines).
+    /// Sorted, deduplicated 1-based line numbers shown completely to the model (truncated lines
+    /// are excluded so edit tools never accept replacements on partially seen lines).
     pub seen_lines: Vec<u32>,
 }
 
@@ -111,15 +115,11 @@ struct GrepInput {
     regex: Option<bool>,
     #[serde(default)]
     case_insensitive: Option<bool>,
-    #[serde(default, alias = "gitignore")]
-    respect_gitignore: Option<bool>,
-    #[serde(default, alias = "hidden")]
-    include_hidden: Option<bool>,
     #[serde(default)]
     context_lines: Option<u32>,
     #[serde(default)]
     max_matches_per_file: Option<u32>,
-    #[serde(default, alias = "skip")]
+    #[serde(default)]
     offset: Option<u32>,
     #[serde(default)]
     limit: Option<u32>,
@@ -127,22 +127,15 @@ struct GrepInput {
     hashline: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfinedRootMode {
-    FallbackWhenUnsupported,
-    Direct,
+struct DisplayRow {
+    is_match: bool,
+    line_text: String,
+    line_truncated: bool,
 }
 
-#[derive(Clone)]
-struct RegisteredConfinedRoot {
-    dir: Arc<SafeDir>,
-    mode: ConfinedRootMode,
-}
-
-/// Brokered regex search tool (`grep`).
+/// Strictly brokered regex search tool (`grep`).
 #[derive(Clone, Default)]
 pub struct GrepTool {
-    confined_roots: BTreeMap<ResourceHandleId, RegisteredConfinedRoot>,
     provenance_recorder: Option<GrepProvenanceRecorder>,
     read_observer: Option<ReadFileObserver>,
     default_hashline: bool,
@@ -150,14 +143,8 @@ pub struct GrepTool {
 
 impl std::fmt::Debug for GrepTool {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let handles: Vec<&str> = self
-            .confined_roots
-            .keys()
-            .map(ResourceHandleId::as_str)
-            .collect();
         formatter
             .debug_struct("GrepTool")
-            .field("confined_roots", &handles)
             .field(
                 "has_provenance_recorder",
                 &self.provenance_recorder.is_some(),
@@ -172,7 +159,6 @@ impl GrepTool {
     /// Create a brokered [`GrepTool`] with hashline (`N:xxxx|...`) formatting enabled by default.
     pub fn new() -> Self {
         Self {
-            confined_roots: BTreeMap::new(),
             provenance_recorder: None,
             read_observer: None,
             default_hashline: true,
@@ -182,39 +168,6 @@ impl GrepTool {
     /// Configure whether hashline output (`N:xxxx|...`) is enabled when callers omit `hashline`.
     pub const fn with_default_hashline(mut self, enabled: bool) -> Self {
         self.default_hashline = enabled;
-        self
-    }
-
-    /// Register a confined [`SafeDir`] for `root_handle` used strictly as a fallback when the
-    /// active `HostCapProxy` does not implement `fs_grep`.
-    pub fn with_confined_root(mut self, root_handle: ResourceHandleId, dir: Arc<SafeDir>) -> Self {
-        self.confined_roots.insert(
-            root_handle,
-            RegisteredConfinedRoot {
-                dir,
-                mode: ConfinedRootMode::FallbackWhenUnsupported,
-            },
-        );
-        self
-    }
-
-    /// Register a confined [`SafeDir`] for `root_handle` to search directly via `walk_confined`
-    /// for in-process hosts.
-    ///
-    /// Execution still revalidates fencing epochs, `root_handle`, and broker read/list grants via
-    /// [`oms_sdk::HostCapProxy`] before touching `dir`.
-    pub fn with_direct_confined_root(
-        mut self,
-        root_handle: ResourceHandleId,
-        dir: Arc<SafeDir>,
-    ) -> Self {
-        self.confined_roots.insert(
-            root_handle,
-            RegisteredConfinedRoot {
-                dir,
-                mode: ConfinedRootMode::Direct,
-            },
-        );
         self
     }
 
@@ -241,7 +194,7 @@ impl Tool for GrepTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             tool_id: "grep".to_owned(),
-            description: "Search UTF-8 workspace files with pure-Rust regex via the OMS Host Capability Broker. Supports `glob` / `!glob` exclusions, `.gitignore` with zero-hit hints, context lines, per-file caps, pagination, line-range selectors (`path.rs:10-50`), and hashline (`N:xxxx|...`) formatting."
+            description: "Search UTF-8 workspace files with pure-Rust regex via the OMS Host Capability Broker (`HostCapProxy::fs_grep`). Supports `glob` / `!glob` exclusions, context lines, per-file caps, pagination, line-range selectors (`path.rs:10-50`), and hashline (`N:xxxx|...`) formatting. Respects `.gitignore` rules and skips hidden files during directory walks."
                 .to_owned(),
             input_schema_json: serde_json::json!({
                 "type": "object",
@@ -282,14 +235,6 @@ impl Tool for GrepTool {
                     "case_insensitive": {
                         "type": "boolean",
                         "description": "Perform case-insensitive matching (defaults to false)."
-                    },
-                    "respect_gitignore": {
-                        "type": "boolean",
-                        "description": "Honor `.gitignore` files and skip `.git` directories (defaults to true)."
-                    },
-                    "include_hidden": {
-                        "type": "boolean",
-                        "description": "Search dotfiles and hidden directories (defaults to false)."
                     },
                     "context_lines": {
                         "type": "integer",
@@ -400,8 +345,6 @@ impl Tool for GrepTool {
             input.globs.as_deref(),
             input.exclude.as_deref(),
         )?;
-        let respect_gitignore = input.respect_gitignore.unwrap_or(true);
-        let include_hidden = input.include_hidden.unwrap_or(false);
         let context_lines = input.context_lines.unwrap_or(0).min(MAX_GREP_CONTEXT_LINES);
         let offset = input.offset.unwrap_or(0) as usize;
         let limit = match input.limit {
@@ -418,7 +361,24 @@ impl Tool for GrepTool {
         }
         let use_hashline = input.hashline.unwrap_or(self.default_hashline);
 
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
+        // Fail closed (`CS-34`): require an explicit matching grep grant; empty grants never bypass.
+        if !authorize_fs_grep(
+            &invocation.granted_capabilities,
+            &root_handle,
+            &relative_path,
+            Some(MAX_GREP_FILE_BYTES as u64),
+        ) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "grep under `{}` on root `{root_handle}` denied by granted capabilities",
+                relative_path.as_str()
+            )));
+        }
+
+        let EpochSnapshot {
+            lease_epoch,
+            policy_epoch,
+            capability_epoch,
+        } = EpochSnapshot::from_invocation(&invocation);
         let scope_display = if relative_path.is_root() {
             "."
         } else {
@@ -437,104 +397,35 @@ impl Tool for GrepTool {
             return Err(SdkError::Cancelled("grep cancelled before search".into()));
         }
 
-        let registered_local = self.confined_roots.get(&root_handle);
         let epochs = (lease_epoch, policy_epoch, capability_epoch);
-        let collection = match registered_local {
-            Some(local) if local.mode == ConfinedRootMode::Direct => {
-                run_local_confined_grep(
-                    &invocation,
-                    &ctx,
-                    &root_handle,
-                    &local.dir,
-                    &relative_path,
-                    &compiled_regex,
-                    &filter_set,
-                    line_ranges.as_deref(),
-                    include_hidden,
-                    respect_gitignore,
-                    epochs,
-                )
-                .await?
-            }
-            maybe_local => {
-                if (!respect_gitignore || include_hidden) && maybe_local.is_none() {
-                    return Err(SdkError::InvalidArgument(unsupported_broker_flags_message(
-                        respect_gitignore,
-                        include_hidden,
-                        true,
-                    )));
-                }
-                let max_matches = if respect_gitignore && !include_hidden {
-                    BROKER_GREP_FETCH_CAP
-                } else {
-                    1
-                };
-                let broker_res = ctx
-                    .host_caps
-                    .fs_grep(HostFsGrepRequest {
-                        root_handle: root_handle.clone(),
-                        relative_path: relative_path.clone(),
-                        pattern: input.pattern.clone(),
-                        regex: use_regex,
-                        case_insensitive,
-                        path_glob: filter_set.broker_grep_path_glob(),
-                        max_matches,
-                        max_file_bytes: Some(MAX_GREP_FILE_BYTES as u64),
-                        lease_epoch,
-                        policy_epoch,
-                        capability_epoch,
-                    })
-                    .await;
+        let resp = ctx
+            .host_caps
+            .fs_grep(HostFsGrepRequest {
+                root_handle: root_handle.clone(),
+                relative_path: relative_path.clone(),
+                pattern: input.pattern.clone(),
+                regex: use_regex,
+                case_insensitive,
+                path_glob: filter_set.broker_grep_path_glob(),
+                max_matches: BROKER_GREP_FETCH_CAP,
+                max_file_bytes: Some(MAX_GREP_FILE_BYTES as u64),
+                lease_epoch,
+                policy_epoch,
+                capability_epoch,
+            })
+            .await?;
 
-                match broker_res {
-                    Ok(resp) => {
-                        if !respect_gitignore || include_hidden {
-                            return Err(SdkError::InvalidArgument(
-                                unsupported_broker_flags_message(
-                                    respect_gitignore,
-                                    include_hidden,
-                                    false,
-                                ),
-                            ));
-                        }
-                        process_broker_grep_response(
-                            resp,
-                            &ctx,
-                            &root_handle,
-                            &relative_path,
-                            &compiled_regex,
-                            &filter_set,
-                            line_ranges.as_deref(),
-                            include_hidden,
-                            respect_gitignore,
-                            epochs,
-                        )
-                        .await?
-                    }
-                    Err(err) if is_fs_grep_unsupported(&err) => {
-                        if let Some(local) = maybe_local {
-                            run_local_confined_grep(
-                                &invocation,
-                                &ctx,
-                                &root_handle,
-                                &local.dir,
-                                &relative_path,
-                                &compiled_regex,
-                                &filter_set,
-                                line_ranges.as_deref(),
-                                include_hidden,
-                                respect_gitignore,
-                                epochs,
-                            )
-                            .await?
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        };
+        let collection = process_broker_grep_response(
+            resp,
+            &ctx,
+            &root_handle,
+            &relative_path,
+            &compiled_regex,
+            &filter_set,
+            line_ranges.as_deref(),
+            epochs,
+        )
+        .await?;
 
         let default_per_file = if collection.is_single_file_target {
             DEFAULT_SINGLE_FILE_MATCH_CAP
@@ -552,12 +443,11 @@ impl Tool for GrepTool {
         let mut capped_matches: Vec<RawMatch> = Vec::new();
 
         for hit in collection.matches {
-            let count = per_file_counts
-                .entry(hit.relative_path.clone())
-                .or_insert(0);
+            let key = hit.relative_path.as_str().to_owned();
+            let count = per_file_counts.entry(key.clone()).or_insert(0);
             *count = count.saturating_add(1);
             if *count > per_file_cap {
-                capped_files.insert(hit.relative_path);
+                capped_files.insert(key);
                 continue;
             }
             capped_matches.push(hit);
@@ -574,16 +464,14 @@ impl Tool for GrepTool {
         };
 
         // Group page matches by file while preserving first-appearance file order.
-        let mut file_order: Vec<String> = Vec::new();
+        let mut file_order: Vec<RelativeResourcePath> = Vec::new();
         let mut grouped: BTreeMap<String, Vec<RawMatch>> = BTreeMap::new();
         for hit in page_matches {
-            if !grouped.contains_key(&hit.relative_path) {
+            let key = hit.relative_path.as_str().to_owned();
+            if !grouped.contains_key(&key) {
                 file_order.push(hit.relative_path.clone());
             }
-            grouped
-                .entry(hit.relative_path.clone())
-                .or_default()
-                .push(hit);
+            grouped.entry(key).or_default().push(hit);
         }
 
         if file_order.is_empty() {
@@ -611,9 +499,8 @@ impl Tool for GrepTool {
                 "offset": offset,
                 "limit": limit,
                 "truncated": false,
+                "line_truncated": false,
                 "has_more": false,
-                "respect_gitignore": respect_gitignore,
-                "include_hidden": include_hidden,
                 "hashline": use_hashline,
                 "matches": [],
             });
@@ -642,14 +529,16 @@ impl Tool for GrepTool {
         let mut rendered_json_bytes: usize = 0;
         let mut rendered_match_count: usize = 0;
         let mut output_byte_capped = false;
+        let mut any_line_truncated = false;
 
         let mut output_sections = Vec::with_capacity(file_order.len());
         let mut matches_json = Vec::new();
 
-        for rel_str in &file_order {
+        for rel_path in &file_order {
             if output_byte_capped {
                 break;
             }
+            let rel_str = rel_path.as_str();
             let Some(file_hits) = grouped.get(rel_str) else {
                 continue;
             };
@@ -661,23 +550,19 @@ impl Tool for GrepTool {
                 let remaining_budget =
                     MAX_GREP_TOTAL_FILE_TEXT_BYTES.saturating_sub(loaded_file_text_bytes);
                 let per_file_cap_bytes = MAX_GREP_FILE_BYTES.min(remaining_budget);
-                let loaded = if per_file_cap_bytes == 0 {
-                    None
-                } else if let Ok(rel_path) = RelativeResourcePath::parse(rel_str) {
+                let (loaded, bytes_read) = if per_file_cap_bytes == 0 {
+                    (None, 0)
+                } else {
                     fetch_full_utf8_via_broker(
                         &ctx,
                         &root_handle,
-                        &rel_path,
+                        rel_path,
                         per_file_cap_bytes,
                         epochs,
                     )
                     .await?
-                } else {
-                    None
                 };
-                if let Some(ref text_val) = loaded {
-                    loaded_file_text_bytes = loaded_file_text_bytes.saturating_add(text_val.len());
-                }
+                loaded_file_text_bytes = loaded_file_text_bytes.saturating_add(bytes_read);
                 loaded
             } else {
                 None
@@ -692,14 +577,14 @@ impl Tool for GrepTool {
             };
             let section_sep_bytes = if output_sections.is_empty() { 0 } else { 2 };
 
-            let mut display_rows: BTreeMap<u32, (bool, String)> = BTreeMap::new();
+            let mut display_rows: BTreeMap<u32, DisplayRow> = BTreeMap::new();
             let mut file_accepted_hits: usize = 0;
             let mut pending_text_bytes = rendered_text_bytes
                 .saturating_add(section_sep_bytes)
                 .saturating_add(header.len());
 
             for hit in file_hits {
-                let mut candidate_rows: Vec<(u32, bool, String)> = Vec::new();
+                let mut candidate_rows: Vec<(u32, DisplayRow)> = Vec::new();
                 if let Some(ref lines) = file_lines {
                     let start_ctx = hit.line_number.saturating_sub(context_lines).max(1);
                     let total_u32 = u32::try_from(lines.len()).unwrap_or(u32::MAX);
@@ -713,20 +598,41 @@ impl Tool for GrepTool {
                         let is_match = line_no == hit.line_number;
                         let line_idx = line_no.saturating_sub(1) as usize;
                         if let Some(&src_line) = lines.get(line_idx) {
-                            candidate_rows.push((line_no, is_match, truncate_grep_line(src_line)));
+                            let (line_text, line_truncated) = truncate_grep_line(src_line);
+                            candidate_rows.push((
+                                line_no,
+                                DisplayRow {
+                                    is_match,
+                                    line_text,
+                                    line_truncated,
+                                },
+                            ));
                         }
                     }
                 } else {
-                    candidate_rows.push((hit.line_number, true, hit.line_text.clone()));
+                    candidate_rows.push((
+                        hit.line_number,
+                        DisplayRow {
+                            is_match: true,
+                            line_text: hit.line_text.clone(),
+                            line_truncated: hit.line_truncated,
+                        },
+                    ));
                 }
 
                 let added_text_bytes: usize = candidate_rows
                     .iter()
-                    .filter(|(line_no, _, _)| !display_rows.contains_key(line_no))
-                    .map(|(line_no, _, line_text)| {
-                        format_grep_row(use_hashline, *line_no, true, line_text)
-                            .len()
-                            .saturating_add(5)
+                    .filter(|(line_no, _)| !display_rows.contains_key(line_no))
+                    .map(|(line_no, row)| {
+                        format_grep_row(
+                            use_hashline,
+                            *line_no,
+                            true,
+                            &row.line_text,
+                            row.line_truncated,
+                        )
+                        .len()
+                        .saturating_add(5)
                     })
                     .sum();
                 let added_json_bytes = rel_str
@@ -746,25 +652,32 @@ impl Tool for GrepTool {
                 file_accepted_hits = file_accepted_hits.saturating_add(1);
                 rendered_match_count = rendered_match_count.saturating_add(1);
 
+                let hit_truncated = candidate_rows
+                    .iter()
+                    .find(|(line_no, _)| *line_no == hit.line_number)
+                    .map_or(hit.line_truncated, |(_, row)| row.line_truncated);
+
                 let mut match_obj = serde_json::json!({
                     "path": rel_str,
                     "line_number": hit.line_number,
                     "line_text": hit.line_text,
+                    "line_truncated": hit_truncated,
                 });
                 if let (Some(col), Some(map)) = (hit.column, match_obj.as_object_mut()) {
                     map.insert("column".to_owned(), serde_json::Value::Number(col.into()));
                 }
                 matches_json.push(match_obj);
 
-                for (line_no, is_match, line_text) in candidate_rows {
+                for (line_no, row) in candidate_rows {
                     display_rows
                         .entry(line_no)
-                        .and_modify(|(existing_match, _)| {
-                            if is_match {
-                                *existing_match = true;
+                        .and_modify(|existing| {
+                            if row.is_match {
+                                existing.is_match = true;
                             }
+                            existing.line_truncated |= row.line_truncated;
                         })
-                        .or_insert((is_match, line_text));
+                        .or_insert(row);
                 }
             }
 
@@ -776,12 +689,24 @@ impl Tool for GrepTool {
             section_lines.push(header);
             let mut prev_line: Option<u32> = None;
             let mut seen_lines = Vec::with_capacity(display_rows.len());
-            for (line_no, (is_match, line_text)) in display_rows {
+            for (line_no, row) in display_rows {
                 if prev_line.is_some_and(|prev| line_no > prev.saturating_add(1)) {
                     section_lines.push("...".to_owned());
                 }
-                section_lines.push(format_grep_row(use_hashline, line_no, is_match, &line_text));
-                seen_lines.push(line_no);
+                section_lines.push(format_grep_row(
+                    use_hashline,
+                    line_no,
+                    row.is_match,
+                    &row.line_text,
+                    row.line_truncated,
+                ));
+                if row.line_truncated {
+                    any_line_truncated = true;
+                } else {
+                    // Record only completely displayed lines in provenance so edit tools never
+                    // overwrite lines whose tail the model did not see.
+                    seen_lines.push(line_no);
+                }
                 prev_line = Some(line_no);
             }
 
@@ -796,20 +721,18 @@ impl Tool for GrepTool {
                 .saturating_add(section_text.len());
             output_sections.push(section_text);
 
-            // Emit read-provenance callbacks strictly for the rendered lines of this file.
-            if let Ok(rel_path) = RelativeResourcePath::parse(rel_str) {
-                if let Some(recorder) = &self.provenance_recorder {
-                    recorder(&GrepProvenanceRecord {
-                        root_handle: root_handle.clone(),
-                        relative_path: rel_path,
-                        file_text: full_text.clone(),
-                        file_hash,
-                        seen_lines: seen_lines.clone(),
-                    });
-                }
-                if let (Some(observer), Some(ref text_val)) = (&self.read_observer, &full_text) {
-                    observer(rel_str, text_val, Some(&seen_lines));
-                }
+            // Emit read-provenance callbacks strictly for the completely rendered lines of this file.
+            if let Some(recorder) = &self.provenance_recorder {
+                recorder(&GrepProvenanceRecord {
+                    root_handle: root_handle.clone(),
+                    relative_path: rel_path.clone(),
+                    file_text: full_text.clone(),
+                    file_hash,
+                    seen_lines: seen_lines.clone(),
+                });
+            }
+            if let (Some(observer), Some(ref text_val)) = (&self.read_observer, &full_text) {
+                observer(rel_str, text_val, Some(&seen_lines));
             }
         }
 
@@ -854,7 +777,7 @@ impl Tool for GrepTool {
             }
         }
 
-        let truncated = has_more || !capped_files.is_empty();
+        let truncated = has_more || !capped_files.is_empty() || any_line_truncated;
         let capped_file_list: Vec<String> = capped_files.into_iter().collect();
         let mut details_json = serde_json::json!({
             "path": relative_path.as_str(),
@@ -867,10 +790,9 @@ impl Tool for GrepTool {
             "limit": limit,
             "max_matches_per_file": per_file_cap,
             "context_lines": context_lines,
-            "respect_gitignore": respect_gitignore,
-            "include_hidden": include_hidden,
             "hashline": use_hashline,
             "truncated": truncated,
+            "line_truncated": any_line_truncated,
             "output_truncated": output_byte_capped,
             "has_more": has_more,
             "capped_files": capped_file_list,
@@ -890,25 +812,4 @@ impl Tool for GrepTool {
             artifacts: Vec::new(),
         })
     }
-}
-
-fn unsupported_broker_flags_message(
-    respect_gitignore: bool,
-    include_hidden: bool,
-    brokered_only: bool,
-) -> String {
-    let unsupported = match (!respect_gitignore, include_hidden) {
-        (true, true) => "`respect_gitignore: false` and `include_hidden: true`",
-        (true, false) => "`respect_gitignore: false`",
-        (false, true) => "`include_hidden: true`",
-        (false, false) => "",
-    };
-    let mode_detail = if brokered_only {
-        "in brokered-only mode"
-    } else {
-        "when the active broker handles `fs_grep`"
-    };
-    format!(
-        "grep {unsupported} is not supported {mode_detail} because HostFsGrepRequest enforces `.gitignore` rules and excludes hidden files during directory walks; target a specific file via `path` or register a direct confined root"
-    )
 }

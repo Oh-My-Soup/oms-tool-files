@@ -758,6 +758,8 @@ mod tests {
             }],
             truncated: true,
             limit_reason: Some(WalkLimitReason::MaxDepth),
+            problems: Vec::new(),
+            omitted_problems: 0,
         };
 
         let config = WorkspaceTreeConfig::default().with_max_depth(MAX_WORKSPACE_TREE_DEPTH_CAP);

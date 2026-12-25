@@ -6,10 +6,10 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_sdk::{HostFsListRequest, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{EpochSnapshot, HostFsListRequest, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
-use crate::{DEFAULT_ROOT_HANDLE, extract_fencing_epochs, workspace_read};
+use crate::{DEFAULT_ROOT_HANDLE, workspace_read};
 
 /// Default maximum directory entries returned by `list_dir` when `max_entries` is omitted.
 pub const DEFAULT_MAX_LIST_ENTRIES: u32 = 256;
@@ -155,7 +155,11 @@ impl Tool for ListDirTool {
             Some(n) => n.min(MAX_LIST_ENTRIES_CAP),
         };
 
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
+        let EpochSnapshot {
+            lease_epoch,
+            policy_epoch,
+            capability_epoch,
+        } = EpochSnapshot::from_invocation(&invocation);
         let display_path = if relative_path.is_root() {
             "."
         } else {

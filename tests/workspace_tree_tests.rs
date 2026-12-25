@@ -305,6 +305,7 @@ impl HostCapProxy for MockGlobStatBroker {
         Ok(HostFsGlobResponse {
             entries: results,
             truncated,
+            skipped_entries: 0,
         })
     }
 }
@@ -1755,6 +1756,7 @@ impl HostCapProxy for StrictGrantTreeBroker {
         Ok(HostFsGlobResponse {
             entries: Vec::new(),
             truncated: false,
+            skipped_entries: 0,
         })
     }
 }
@@ -2406,7 +2408,11 @@ impl HostCapProxy for ConfinedGlobListBroker {
                 byte_size: walk_entry.byte_len,
             });
         }
-        Ok(HostFsGlobResponse { entries, truncated })
+        Ok(HostFsGlobResponse {
+            entries,
+            truncated,
+            skipped_entries: 0,
+        })
     }
 }
 

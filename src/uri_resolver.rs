@@ -225,6 +225,12 @@ pub trait InternalUriResolver: Send + Sync {
         invocation: &ToolInvocation,
         ctx: &ToolExecutionContext,
     ) -> Result<ResolvedInternalResource, SdkError>;
+
+    /// Schemes registered with this resolver (used to advertise only active schemes in tool
+    /// descriptions). Defaults to empty.
+    fn supported_schemes(&self) -> Vec<InternalUriScheme> {
+        Vec::new()
+    }
 }
 
 /// Per-scheme registry implementing [`InternalUriResolver`] with fail-closed default for
@@ -281,5 +287,9 @@ impl InternalUriResolver for InternalUriRegistry {
             )));
         };
         handler.resolve(uri, invocation, ctx).await
+    }
+
+    fn supported_schemes(&self) -> Vec<InternalUriScheme> {
+        self.handlers.keys().copied().collect()
     }
 }

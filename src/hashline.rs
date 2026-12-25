@@ -1,5 +1,5 @@
 //! Hashline formatting, prefix stripping, and truncation-marker detection shared across
-//! `read_file`, `grep`, and `write_file`.
+//! `read_file` and `grep`.
 
 use std::fmt::Write as _;
 
@@ -560,7 +560,11 @@ fn is_hashline_file_header(line: &str) -> bool {
     !path.is_empty() && tag.len() == 4 && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Split an explicit `N:xxxx|body` prefix (with optional leading whitespace / `>>` / `*` / `+` / `-`).
+/// Split an explicit `N:xxxx|body` prefix emitted by OMS tools (with optional leading whitespace
+/// or grep sigil `>>` / `*` / `+` / `-`).
+///
+/// Requires an exact 4-hex-digit tag matching [`compute_line_hash_tag`] of `body` so ordinary
+/// user lines such as `09:00|Standup` are never mistaken for hashline anchors.
 fn split_hashed_pipe_prefix(line: &str) -> Option<(u64, &str)> {
     let rest = strip_optional_grep_sigil(line);
     let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -570,10 +574,14 @@ fn split_hashed_pipe_prefix(line: &str) -> Option<(u64, &str)> {
     let number: u64 = rest.get(..digit_len)?.parse().ok()?;
     let after_num = rest.get(digit_len..)?.strip_prefix(':')?;
     let hex_len = after_num.bytes().take_while(u8::is_ascii_hexdigit).count();
-    if !(2..=8).contains(&hex_len) {
+    if hex_len != 4 {
         return None;
     }
-    let body = after_num.get(hex_len..)?.strip_prefix('|')?;
+    let tag = after_num.get(..4)?;
+    let body = after_num.get(4..)?.strip_prefix('|')?;
+    if !tag.eq_ignore_ascii_case(&compute_line_hash_tag(body)) {
+        return None;
+    }
     Some((number, body))
 }
 

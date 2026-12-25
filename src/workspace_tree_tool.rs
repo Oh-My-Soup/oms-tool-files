@@ -21,13 +21,13 @@ use oms_contracts::{
 };
 use oms_platform_fs_safe::{DEFAULT_WALK_MAX_DEPTH, SafeDir, WalkLimitReason};
 use oms_sdk::{
-    HostFsListRequest, SdkError, Tool, ToolExecutionContext,
+    EpochSnapshot, HostFsListRequest, SdkError, Tool, ToolExecutionContext,
     fs_grant::{authorize_fs_glob, authorize_fs_list},
 };
 use serde::Deserialize;
 
 use crate::{
-    DEFAULT_ROOT_HANDLE, extract_fencing_epochs,
+    DEFAULT_ROOT_HANDLE,
     glob_filter::{
         AuthorizedWalkParams, has_hidden_component, strip_scope_prefix, walk_confined_authorized,
     },
@@ -379,7 +379,11 @@ impl Tool for WorkspaceTreeTool {
         };
         let config = self.resolve_config(&input);
         let validated = ValidatedTreeConfig::from_config(&config)?;
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
+        let EpochSnapshot {
+            lease_epoch,
+            policy_epoch,
+            capability_epoch,
+        } = EpochSnapshot::from_invocation(&invocation);
         let broker_req = BrokeredWorkspaceTreeRequest {
             root_handle: root_handle.clone(),
             relative_path: relative_path.clone(),
