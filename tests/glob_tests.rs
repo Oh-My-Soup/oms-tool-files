@@ -641,3 +641,34 @@ fn glob_filter_honors_dir_only_and_anchored_exclusions_and_rejects_slash_only_pa
     .unwrap();
     assert_eq!(normalized.walk_exclude_patterns(), vec!["/foo/", "bar/"]);
 }
+
+#[tokio::test]
+async fn glob_brokered_falls_back_to_wildcard_when_prefix_expansion_exceeds_walk_limits() {
+    // 2048 x 2-byte UTF-8 char = 4096 bytes (at `MAX_GLOB_PATTERN_BYTES`): valid on its own,
+    // but prefixing `"**/"` would produce 4099 bytes (> 4096). `broker_grep_path_glob()` /
+    // `broker_glob_pattern()` must fall back to `"**/*"` instead of passing an oversized pattern
+    // to the broker, while local post-filtering still matches the exact file name.
+    let near_limit_name = "é".repeat(2048);
+    assert_eq!(near_limit_name.len(), 4096);
+
+    let mut broker = MockGlobBroker::new("workspace", 5);
+    broker.add_file(&near_limit_name, 12, Some(1000));
+    broker.add_file("other.txt", 5, Some(900));
+    let broker = Arc::new(broker);
+
+    let out = GlobTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({ "pattern": near_limit_name, "file_type": "file" }),
+                5,
+            ),
+            make_ctx(broker.clone()),
+        )
+        .await
+        .expect("near-limit slashless pattern must fall back to wildcard broker query");
+
+    let recorded = broker.recorded_patterns.lock().unwrap().clone();
+    assert_eq!(recorded, vec!["**/*"]);
+    assert_eq!(out.details_json["entry_count"], 1);
+    assert_eq!(out.details_json["entries"][0]["path"], near_limit_name);
+}

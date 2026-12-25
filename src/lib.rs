@@ -3,9 +3,12 @@
 //!
 //! # Security Architecture
 //! - `#![forbid(unsafe_code)]`
-//! - Never opens workspace files via ambient `std::fs`: all filesystem access goes strictly
-//!   through [`oms_sdk::HostCapProxy`] broker callbacks (`fs_read`, `fs_list`, `fs_stat`,
-//!   `fs_glob`, `fs_grep`).
+//! - Never opens workspace files via ambient `std::fs`: `read_file`, `list_dir`, `grep`, `glob`,
+//!   and brokered `tree` go strictly through [`oms_sdk::HostCapProxy`] callbacks (`fs_read`,
+//!   `fs_list`, `fs_stat`, `fs_glob`, `fs_grep`), while host-side `build_workspace_tree*` and
+//!   explicitly registered [`WorkspaceTreeTool::with_confined_root`] /
+//!   [`WorkspaceTreeTool::with_direct_confined_root`] traverse handle-confined
+//!   [`oms_platform_fs_safe::SafeDir`] roots (`walk_confined` / `walk_confined_authorized`).
 //! - Lexically validates every relative path via [`oms_contracts::RelativeResourcePath::parse`],
 //!   checks `granted_capabilities` fail-closed (`CS-34`), and forwards fencing epochs
 //!   (`lease_epoch`, `policy_epoch`, `capability_epoch`) from the invocation's

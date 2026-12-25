@@ -1,4 +1,5 @@
-//! Shared glob inclusion/exclusion pattern parsing and validation for `glob` and `grep`.
+//! Shared glob inclusion/exclusion pattern parsing, validation, and broker-authorized confined
+//! walk helpers (`walk_confined_authorized`) for `glob`, `grep`, and `tree`.
 
 use std::collections::BTreeSet;
 
@@ -105,18 +106,20 @@ impl GlobFilterSet {
     }
 
     /// Build a normalized single-pattern filter suitable for
-    /// [`oms_sdk::HostFsGrepRequest::path_glob`], or `None` when zero or multiple includes exist.
+    /// [`oms_sdk::HostFsGrepRequest::path_glob`], or `None` when zero/multiple includes exist or
+    /// prefix expansion would exceed `oms-platform-fs-safe` byte/NFA limits.
     pub(crate) fn broker_grep_path_glob(&self) -> Option<String> {
         let raw = self.single_include()?;
         let normalized = normalize_glob_pattern_str(raw);
         if normalized.is_empty() {
             return None;
         }
-        if !normalized.contains('/') && normalized != "**" {
-            Some(format!("**/{normalized}"))
+        let candidate = if !normalized.contains('/') && normalized != "**" {
+            format!("**/{normalized}")
         } else {
-            Some(normalized.to_owned())
-        }
+            normalized.to_owned()
+        };
+        is_walk_compatible_glob_pattern(&candidate).then_some(candidate)
     }
 
     /// Returns `true` when any exclusion patterns (`!glob` / `exclude`) are configured.
