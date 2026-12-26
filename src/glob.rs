@@ -11,6 +11,7 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
+use oms_platform_fs_safe::FsSafeError;
 use oms_sdk::{
     EpochSnapshot, HostFsEntryKind, HostFsGlobRequest, HostFsStatRequest, SdkError, Tool,
     ToolExecutionContext, fs_grant::authorize_fs_glob,
@@ -499,7 +500,7 @@ async fn run_broker_glob_postprocess(
         if !include_hidden && has_hidden_component(rel_under_scope) {
             continue;
         }
-        if !filter_set.matches(rel_under_scope) {
+        if !filter_set.matches_entry(rel_under_scope, entry.kind == HostFsEntryKind::Directory) {
             continue;
         }
         matched.push(RankedGlobEntry {
@@ -570,6 +571,26 @@ fn compare_ranked_entry(left: &RankedGlobEntry, right: &RankedGlobEntry) -> Orde
     }
 }
 
-fn is_fs_stat_unsupported(error: &SdkError) -> bool {
+pub(crate) fn map_fs_safe_error(error: FsSafeError) -> SdkError {
+    match error {
+        FsSafeError::PathTraversal { .. }
+        | FsSafeError::AbsolutePathNotAllowed { .. }
+        | FsSafeError::SymlinkBlocked { .. }
+        | FsSafeError::PathEscape { .. }
+        | FsSafeError::PermissionDenied { .. }
+        | FsSafeError::ReservedMetadataPath { .. } => SdkError::CapabilityDenied(error.to_string()),
+        FsSafeError::NotFound { .. } => SdkError::NotFound(error.to_string()),
+        FsSafeError::InvalidPath { .. }
+        | FsSafeError::NotARegularFile { .. }
+        | FsSafeError::NotADirectory { .. } => SdkError::InvalidArgument(error.to_string()),
+        other => SdkError::Internal(other.to_string()),
+    }
+}
+
+pub(crate) fn is_fs_glob_unsupported(error: &SdkError) -> bool {
+    matches!(error, SdkError::CapabilityDenied(msg) if msg.contains("fs_glob is not supported"))
+}
+
+pub(crate) fn is_fs_stat_unsupported(error: &SdkError) -> bool {
     matches!(error, SdkError::CapabilityDenied(msg) if msg.contains("fs_stat is not supported"))
 }

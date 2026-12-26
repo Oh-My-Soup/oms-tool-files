@@ -616,6 +616,89 @@ fn glob_filter_rejects_double_bang_exclusion_inversion_and_supports_escaped_bang
     assert!(!parsed.matches("foo"));
 }
 
+#[test]
+fn glob_filter_honors_dir_only_and_anchored_exclusions_and_rejects_slash_only_patterns() {
+    for bad in ["/", "//", "///", "./", "././", ".//", "!/", r"foo\/"] {
+        let err = GlobFilterSet::parse(Some(bad), None, None)
+            .expect_err("slash-only or dangling-escape inline pattern must fail closed");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for inline {bad:?}, got {err:?}"
+        );
+        let extra = vec![bad.to_owned()];
+        let excl_err = GlobFilterSet::parse(None, None, Some(&extra))
+            .expect_err("slash-only or dangling-escape exclude pattern must fail closed");
+        assert!(
+            matches!(excl_err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for exclude {bad:?}, got {excl_err:?}"
+        );
+    }
+
+    // Directory-only trailing slash preserves regular files while excluding directories and descendants.
+    let dir_only = GlobFilterSet::parse(None, None, Some(&["foo/".to_owned()])).unwrap();
+    assert!(dir_only.matches("foo"));
+    assert!(dir_only.matches("sub/foo"));
+    assert!(!dir_only.matches_entry("foo", true));
+    assert!(!dir_only.matches_entry("sub/foo", true));
+    assert!(!dir_only.matches("foo/bar.rs"));
+    assert!(!dir_only.matches("sub/foo/bar.rs"));
+
+    // Leading slash anchors the exclusion to the scan root.
+    let anchored_dir = GlobFilterSet::parse(None, None, Some(&["/foo/".to_owned()])).unwrap();
+    assert!(anchored_dir.matches("foo"));
+    assert!(!anchored_dir.matches_entry("foo", true));
+    assert!(!anchored_dir.matches("foo/bar.rs"));
+    assert!(anchored_dir.matches_entry("sub/foo", true));
+    assert!(anchored_dir.matches("sub/foo/bar.rs"));
+
+    // Path-containing directory-only wildcard exclusion matches ancestor directory prefixes.
+    let wildcard_dir = GlobFilterSet::parse(None, None, Some(&["a/*/foo/".to_owned()])).unwrap();
+    assert!(wildcard_dir.matches("a/x/foo"));
+    assert!(!wildcard_dir.matches_entry("a/x/foo", true));
+    assert!(!wildcard_dir.matches("a/x/foo/leaf.rs"));
+    assert!(wildcard_dir.matches_entry("b/x/foo", true));
+
+    // `walk_exclude_patterns` normalizes repeated boundary slashes and redundant `./` prefixes.
+    let normalized = GlobFilterSet::parse(
+        None,
+        None,
+        Some(&["//foo//".to_owned(), "./bar/".to_owned()]),
+    )
+    .unwrap();
+    assert_eq!(normalized.walk_exclude_patterns(), vec!["/foo/", "bar/"]);
+}
+
+#[tokio::test]
+async fn glob_brokered_falls_back_to_wildcard_when_prefix_expansion_exceeds_walk_limits() {
+    // 2048 x 2-byte UTF-8 char = 4096 bytes (at `MAX_GLOB_PATTERN_BYTES`): valid on its own,
+    // but prefixing `"**/"` would produce 4099 bytes (> 4096). `broker_grep_path_glob()` /
+    // `broker_glob_pattern()` must fall back to `"**/*"` instead of passing an oversized pattern
+    // to the broker, while local post-filtering still matches the exact file name.
+    let near_limit_name = "é".repeat(2048);
+    assert_eq!(near_limit_name.len(), 4096);
+
+    let mut broker = MockGlobBroker::new("workspace", 5);
+    broker.add_file(&near_limit_name, 12, Some(1000));
+    broker.add_file("other.txt", 5, Some(900));
+    let broker = Arc::new(broker);
+
+    let out = GlobTool::new()
+        .execute(
+            make_invocation(
+                serde_json::json!({ "pattern": near_limit_name, "file_type": "file" }),
+                5,
+            ),
+            make_ctx(broker.clone()),
+        )
+        .await
+        .expect("near-limit slashless pattern must fall back to wildcard broker query");
+
+    let recorded = broker.recorded_patterns.lock().unwrap().clone();
+    assert_eq!(recorded, vec!["**/*"]);
+    assert_eq!(out.details_json["entry_count"], 1);
+    assert_eq!(out.details_json["entries"][0]["path"], near_limit_name);
+}
+
 #[tokio::test]
 async fn glob_surfaces_broker_skipped_entries_in_text_and_details() {
     let mut broker = MockGlobBroker::new("workspace", 5);

@@ -1,11 +1,14 @@
 //! `oms-tool-files`: Confined brokered read-only workspace filesystem tools (`read_file`,
-//! `list_dir`, `grep`, `glob`) for OMS v2 (RFC-0001 v5).
+//! `list_dir`, `grep`, `glob`, `tree`) for OMS v2 (RFC-0001 v5).
 //!
 //! # Security Architecture
 //! - `#![forbid(unsafe_code)]`
-//! - Never opens workspace files via ambient `std::fs`: all filesystem access goes strictly
-//!   through [`oms_sdk::HostCapProxy`] broker callbacks (`fs_read`, `fs_list`, `fs_stat`,
-//!   `fs_glob`, `fs_grep`).
+//! - Never opens workspace files via ambient `std::fs`: `read_file`, `list_dir`, `grep`, `glob`,
+//!   and brokered `tree` go strictly through [`oms_sdk::HostCapProxy`] callbacks (`fs_read`,
+//!   `fs_list`, `fs_stat`, `fs_glob`, `fs_grep`), while host-side `build_workspace_tree*` and
+//!   explicitly registered [`WorkspaceTreeTool::with_confined_root`] /
+//!   [`WorkspaceTreeTool::with_direct_confined_root`] traverse handle-confined
+//!   [`oms_platform_fs_safe::SafeDir`] roots (`walk_confined` / `walk_confined_authorized`).
 //! - Lexically validates every relative path via [`oms_contracts::RelativeResourcePath::parse`],
 //!   checks `granted_capabilities` fail-closed (`CS-34`), and forwards fencing epochs
 //!   (`lease_epoch`, `policy_epoch`, `capability_epoch`) from the invocation's
@@ -30,6 +33,11 @@ mod read_uri;
 #[cfg(test)]
 mod tests;
 mod uri_resolver;
+mod workspace_tree;
+mod workspace_tree_assemble;
+mod workspace_tree_broker;
+mod workspace_tree_render;
+mod workspace_tree_tool;
 
 use std::sync::Arc;
 
@@ -65,6 +73,21 @@ pub use uri_resolver::{
     InternalUriRegistry, InternalUriResolver, InternalUriScheme, ParsedInternalUri,
     ResolvedInternalContent, ResolvedInternalResource,
 };
+pub use workspace_tree::{
+    DEFAULT_WORKSPACE_TREE_IGNORED_DIRS, DEFAULT_WORKSPACE_TREE_MAX_DEPTH,
+    DEFAULT_WORKSPACE_TREE_MAX_ENTRIES, DEFAULT_WORKSPACE_TREE_MAX_LINES,
+    DEFAULT_WORKSPACE_TREE_MAX_OUTPUT_BYTES, DEFAULT_WORKSPACE_TREE_PER_DIR_LIMIT,
+    MAX_WORKSPACE_TREE_DEPTH_CAP, MAX_WORKSPACE_TREE_ENTRIES_CAP, MAX_WORKSPACE_TREE_LINES_CAP,
+    MAX_WORKSPACE_TREE_OUTPUT_BYTES_CAP, MAX_WORKSPACE_TREE_PER_DIR_LIMIT_CAP, TreeMetadataMode,
+    TreeRenderStyle, TreeSortOrder, TreeTruncationReason, WORKSPACE_TREE_TOOL_ID, WorkspaceTree,
+    WorkspaceTreeConfig, WorkspaceTreeEntryKind, WorkspaceTreeNode, build_workspace_tree,
+    build_workspace_tree_scoped,
+};
+pub use workspace_tree_broker::{BrokeredWorkspaceTreeRequest, build_workspace_tree_via_broker};
+pub use workspace_tree_render::{
+    format_byte_size, format_unix_ms_utc, render_startup_workspace_tree,
+};
+pub use workspace_tree_tool::WorkspaceTreeTool;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-files";
